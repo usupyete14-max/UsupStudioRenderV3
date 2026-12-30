@@ -149,6 +149,103 @@ export function PreviewQualityControls({
   );
 }
 
+export interface SceneJumpControlsProps {
+  shots: Shot[];
+  sceneJumpItems?: Array<{ label: string; durationSeconds?: number }>;
+  activeShotIndex: number;
+  disabled: boolean;
+  mobileFit?: boolean;
+  surface?: boolean;
+  onSelectShot: (shotIndex: number) => void;
+}
+
+export function SceneJumpControls({
+  shots,
+  sceneJumpItems,
+  activeShotIndex,
+  disabled,
+  mobileFit = false,
+  surface = false,
+  onSelectShot,
+}: SceneJumpControlsProps) {
+  const count = sceneJumpItems ? sceneJumpItems.length : shots.length;
+
+  return (
+    <div
+      data-testid="scene-jump-controls"
+      className={
+        surface
+          ? 'rounded-xl bg-[#181b20] border border-[#262b31] p-4 space-y-3'
+          : 'pt-0.5'
+      }
+    >
+      {surface && (
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#262b31]">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-[#d1d5db]">
+            Daftar Adegan
+          </h2>
+          <span className="font-mono tabular-nums text-[11px] text-[#ffd23f]">
+            {activeShotIndex + 1}/{Math.max(1, count)}
+          </span>
+        </div>
+      )}
+      <div
+        role="group"
+        aria-label="Loncat ke adegan"
+        className={`flex flex-wrap items-center gap-1.5 ${
+          mobileFit || surface ? '' : 'max-h-[76px] overflow-y-auto'
+        }`}
+      >
+        {sceneJumpItems
+          ? sceneJumpItems.map((scene, idx) => {
+              const isActive = idx === activeShotIndex;
+              const durLabel =
+                typeof scene.durationSeconds === 'number'
+                  ? ` (${scene.durationSeconds.toFixed(1)} dtk)`
+                  : '';
+              return (
+                <button
+                  key={`jump-pkg-${idx}`}
+                  type="button"
+                  onClick={() => onSelectShot(idx)}
+                  disabled={disabled}
+                  aria-pressed={isActive}
+                  title={`Adegan ${idx + 1} — ${scene.label}${durLabel}`}
+                  className={`${mobileFit ? 'min-h-[44px] px-3' : 'min-h-[32px] px-2.5'} py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
+                    isActive
+                      ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                      : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
+                  }`}
+                >
+                  Adegan {idx + 1}
+                </button>
+              );
+            })
+          : shots.map((shot, idx) => {
+              const isActive = idx === activeShotIndex;
+              return (
+                <button
+                  key={`jump-${shot.angle}-${idx}`}
+                  type="button"
+                  onClick={() => onSelectShot(idx)}
+                  disabled={disabled}
+                  aria-pressed={isActive}
+                  title={`Adegan ${idx + 1} — ${getAngleLabel(shot.angle)} (${shot.durasi} dtk)`}
+                  className={`${mobileFit ? 'min-h-[44px] px-3' : 'min-h-[32px] px-2.5'} py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
+                    isActive
+                      ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                      : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
+                  }`}
+                >
+                  Adegan {idx + 1}
+                </button>
+              );
+            })}
+      </div>
+    </div>
+  );
+}
+
 interface EnginePreviewProps {
   status: 'idle' | 'loading' | 'ready' | 'error';
   errorMessage: string | null;
@@ -168,6 +265,7 @@ interface EnginePreviewProps {
   sceneJumpItems?: Array<{ label: string; durationSeconds?: number }>;
   mobileFit?: boolean;
   hideQualityControls?: boolean;
+  hideSceneJumpControls?: boolean;
   onTogglePlay: () => void;
   onStepFrame: (delta: number) => void;
   onScrubFrame: (frame: number) => void;
@@ -196,6 +294,7 @@ export function EnginePreview({
   sceneJumpItems,
   mobileFit = false,
   hideQualityControls = false,
+  hideSceneJumpControls = false,
   onTogglePlay,
   onStepFrame,
   onScrubFrame,
@@ -207,11 +306,11 @@ export function EnginePreview({
   const isReady = status === 'ready';
   const controlsDisabled = !isReady || isRendering;
   const maxFrame = Math.max(0, timeline.totalFrames - 1);
-  // Desktop stage scales by viewport height so the full 9:16 frame + controls fit cleanly without clipping.
+  // Desktop stage scales to fill available viewport height without scrolling or clipping.
   const stageSizeCls = mobileFit
     ? 'w-[min(210px,56vw)] aspect-[9/16]'
-    : 'h-[clamp(260px,calc(100dvh-250px),610px)] w-auto max-w-full aspect-[9/16]';
-  const ctrlWidthCls = mobileFit ? 'w-full max-w-[340px]' : 'w-full max-w-[360px]';
+    : 'h-[clamp(280px,calc(100dvh-204px),660px)] w-auto max-w-full aspect-[9/16]';
+  const ctrlWidthCls = mobileFit ? 'w-full max-w-[340px]' : 'w-full max-w-[372px]';
 
   return (
     <section
@@ -392,60 +491,17 @@ export function EnginePreview({
           />
         )}
 
-        {/* Scene jump buttons (Adegan 1, 2, ...) */}
-        <div
-          role="group"
-          aria-label="Loncat ke adegan"
-          className={`flex flex-wrap items-center gap-1.5 pt-0.5 ${
-            mobileFit ? '' : 'max-h-[76px] overflow-y-auto'
-          }`}
-        >
-          {sceneJumpItems
-            ? sceneJumpItems.map((scene, idx) => {
-                const isActive = idx === activeShotIndex;
-                const durLabel =
-                  typeof scene.durationSeconds === 'number'
-                    ? ` (${scene.durationSeconds.toFixed(1)} dtk)`
-                    : '';
-                return (
-                  <button
-                    key={`jump-pkg-${idx}`}
-                    type="button"
-                    onClick={() => onSelectShot(idx)}
-                    disabled={controlsDisabled}
-                    aria-pressed={isActive}
-                    title={`Adegan ${idx + 1} — ${scene.label}${durLabel}`}
-                    className={`${mobileFit ? 'min-h-[44px] px-3' : 'min-h-[32px] px-2.5'} py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
-                      isActive
-                        ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
-                        : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
-                    }`}
-                  >
-                    Adegan {idx + 1}
-                  </button>
-                );
-              })
-            : shots.map((shot, idx) => {
-                const isActive = idx === activeShotIndex;
-                return (
-                  <button
-                    key={`jump-${shot.angle}-${idx}`}
-                    type="button"
-                    onClick={() => onSelectShot(idx)}
-                    disabled={controlsDisabled}
-                    aria-pressed={isActive}
-                    title={`Adegan ${idx + 1} — ${getAngleLabel(shot.angle)} (${shot.durasi} dtk)`}
-                    className={`${mobileFit ? 'min-h-[44px] px-3' : 'min-h-[32px] px-2.5'} py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
-                      isActive
-                        ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
-                        : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
-                    }`}
-                  >
-                    Adegan {idx + 1}
-                  </button>
-                );
-              })}
-        </div>
+        {/* Keep scene jump buttons inline on Mode HP; Mode Desktop renders them in the leftmost sidebar */}
+        {!hideSceneJumpControls && (
+          <SceneJumpControls
+            shots={shots}
+            sceneJumpItems={sceneJumpItems}
+            activeShotIndex={activeShotIndex}
+            disabled={controlsDisabled}
+            mobileFit={mobileFit}
+            onSelectShot={onSelectShot}
+          />
+        )}
       </div>
     </section>
   );

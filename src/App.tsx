@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Monitor, RefreshCw, Settings, Smartphone } from 'lucide-react';
+import { Monitor, RefreshCw, Settings, SlidersHorizontal, Smartphone } from 'lucide-react';
 import { CONTOH_CERITA } from './data/sampleStory';
 import {
   computeStoryTimeline,
@@ -40,7 +40,11 @@ import {
 } from './utils/audioProcessor';
 import { clampSfxStartSeconds, clampVolume } from './utils/audioHelpers';
 import type { StorySegmentMatch } from './utils/audioSplitter';
-import { EnginePreview, PreviewQualityControls } from './components/EnginePreview';
+import {
+  EnginePreview,
+  PreviewQualityControls,
+  SceneJumpControls,
+} from './components/EnginePreview';
 import { StoryEditor } from './components/StoryEditor';
 import { RenderPanel, type RenderState } from './components/RenderPanel';
 import { AudioPanel } from './components/AudioPanel';
@@ -56,6 +60,8 @@ import { DevNoticeModal } from './components/DevNoticeModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { ProjectManagerPanel } from './components/ProjectManagerPanel';
 import { VisualCheckPanel } from './components/VisualCheckPanel';
+import { HomePage } from './components/HomePage';
+import { TimelineEditorPage } from './components/TimelineEditorPage';
 import {
   computeVisualCheckTimes,
   type EnginePackageV1,
@@ -240,6 +246,9 @@ export default function App() {
   const [arrangeNotice, setArrangeNotice] = useState<string | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [isDecodingAudio, setIsDecodingAudio] = useState<boolean>(false);
+  const [narratorOffsetSeconds, setNarratorOffsetSeconds] = useState<number>(0);
+  const [narratorVolume, setNarratorVolume] = useState<number>(1);
+  const [narratorMuted, setNarratorMuted] = useState<boolean>(false);
   const [sfxClips, setSfxClips] = useState<SfxAudioClip[]>([]);
   const [sfxError, setSfxError] = useState<string | null>(null);
   const [isDecodingSfx, setIsDecodingSfx] = useState<boolean>(false);
@@ -311,8 +320,9 @@ export default function App() {
   const [voSuccess, setVoSuccess] = useState<string | null>(null);
   const [voFallbackNote, setVoFallbackNote] = useState<string | null>(null);
 
-  // Fitur 1: UI Mode selector (localStorage) & Mode HP bottom tab
+  // Fitur 1: UI Mode selector (localStorage), page switcher (Home / Studio / Timeline) & Mode HP bottom tab
   const [uiMode, setUiMode] = useState<StudioUiMode | null>(() => loadSavedUiMode());
+  const [activePage, setActivePage] = useState<'home' | 'studio' | 'timeline'>('home');
   const [mobileTab, setMobileTab] = useState<MobileNavTab>('pratinjau');
 
   // Fitur 2: Projects (IndexedDB + autosave + single-file backup)
@@ -353,6 +363,9 @@ export default function App() {
   const arrangedUrlRef = useRef<string | null>(null);
   const effectiveAudioBufferRef = useRef<AudioBuffer | null>(null);
   const effectiveAudioDurationRef = useRef<number>(0);
+  const narratorOffsetRef = useRef<number>(0);
+  const narratorVolumeRef = useRef<number>(1);
+  const narratorMutedRef = useRef<boolean>(false);
   const sfxClipsRef = useRef<SfxAudioClip[]>([]);
   const sfxAudioRefs = useRef<Record<string, HTMLAudioElement | null>>({});
 
@@ -414,6 +427,17 @@ export default function App() {
   useEffect(() => {
     sfxClipsRef.current = sfxClips;
   }, [sfxClips]);
+
+  useEffect(() => {
+    narratorOffsetRef.current = narratorOffsetSeconds;
+    narratorVolumeRef.current = narratorVolume;
+    narratorMutedRef.current = narratorMuted;
+    const el = audioRef.current;
+    if (el) {
+      el.volume = clampVolume(narratorVolume);
+      el.muted = narratorMuted;
+    }
+  }, [narratorOffsetSeconds, narratorVolume, narratorMuted]);
 
   // Cleanup object URLs and active abort controllers on unmount
   useEffect(() => {
@@ -597,11 +621,15 @@ export default function App() {
       const el = audioRef.current;
       const durationSec = effectiveAudioDurationRef.current;
       if (el && effectiveAudioBufferRef.current) {
-        if (targetSec < durationSec) {
-          el.currentTime = targetSec;
+        const offsetSec = narratorOffsetRef.current;
+        const relSec = targetSec - offsetSec;
+        el.volume = clampVolume(narratorVolumeRef.current);
+        el.muted = narratorMutedRef.current;
+        if (relSec >= 0 && relSec < durationSec && !narratorMutedRef.current) {
+          el.currentTime = relSec;
         } else {
-          el.currentTime = Math.max(0, durationSec - 0.01);
           if (!el.paused) el.pause();
+          el.currentTime = 0;
         }
       }
 
@@ -609,8 +637,9 @@ export default function App() {
         const sfxEl = sfxAudioRefs.current[clip.id];
         if (!sfxEl) continue;
         sfxEl.volume = clampVolume(clip.volume);
+        sfxEl.muted = Boolean(clip.muted);
         const relSec = targetSec - clip.startSeconds;
-        if (relSec >= 0 && relSec < clip.asset.durationSeconds) {
+        if (relSec >= 0 && relSec < clip.asset.durationSeconds && !clip.muted) {
           sfxEl.currentTime = relSec;
         } else {
           if (!sfxEl.paused) sfxEl.pause();
@@ -1002,8 +1031,11 @@ export default function App() {
     const hasEffectiveAudio = Boolean(effectiveAudioBufferRef.current);
     const currentAudioDuration = effectiveAudioDurationRef.current;
     if (audioEl && hasEffectiveAudio) {
-      if (startSec < currentAudioDuration) {
-        audioEl.currentTime = startSec;
+      audioEl.volume = clampVolume(narratorVolumeRef.current);
+      audioEl.muted = narratorMutedRef.current;
+      const relStart = startSec - narratorOffsetRef.current;
+      if (relStart >= 0 && relStart < currentAudioDuration && !narratorMutedRef.current) {
+        audioEl.currentTime = relStart;
         void audioEl.play().catch(() => {
           // Ignore autoplay restriction if triggered programmatically
         });
@@ -1016,8 +1048,9 @@ export default function App() {
       const sfxEl = sfxAudioRefs.current[clip.id];
       if (!sfxEl) continue;
       sfxEl.volume = clampVolume(clip.volume);
+      sfxEl.muted = Boolean(clip.muted);
       const relSec = startSec - clip.startSeconds;
-      if (relSec >= 0 && relSec < clip.asset.durationSeconds) {
+      if (relSec >= 0 && relSec < clip.asset.durationSeconds && !clip.muted) {
         sfxEl.currentTime = relSec;
         void sfxEl.play().catch(() => {});
       } else {
@@ -1034,26 +1067,31 @@ export default function App() {
       const prevSec = prevFrame / timeline.fps;
       const looped = targetFrame < prevFrame;
 
-      // Restart or mute narrator audio when preview loops around
+      // Sync narrator audio offset, mute, volume, cue entry, exit, and loop
       if (audioEl && hasEffectiveAudio) {
-        if (looped) {
-          audioEl.currentTime = currentSec;
-          if (currentSec < currentAudioDuration) {
-            void audioEl.play().catch(() => {});
-          }
-        } else if (currentSec >= currentAudioDuration && !audioEl.paused) {
+        audioEl.volume = clampVolume(narratorVolumeRef.current);
+        audioEl.muted = narratorMutedRef.current;
+        const nStart = narratorOffsetRef.current;
+        const nEnd = nStart + currentAudioDuration;
+        const nInWindow = !narratorMutedRef.current && currentSec >= nStart && currentSec < nEnd;
+        const nWasInWindow = prevSec >= nStart && prevSec < nEnd;
+        if (nInWindow && (looped || !nWasInWindow || audioEl.paused)) {
+          audioEl.currentTime = Math.max(0, currentSec - nStart);
+          void audioEl.play().catch(() => {});
+        } else if (!nInWindow && !audioEl.paused) {
           audioEl.pause();
         }
       }
 
-      // Sync SFX clips cleanly on loop, cue entry, and exit
+      // Sync SFX clips cleanly on loop, mute, cue entry, and exit
       for (const clip of sfxClipsRef.current) {
         const sfxEl = sfxAudioRefs.current[clip.id];
         if (!sfxEl) continue;
         sfxEl.volume = clampVolume(clip.volume);
+        sfxEl.muted = Boolean(clip.muted);
         const start = clip.startSeconds;
         const end = start + clip.asset.durationSeconds;
-        const inWindow = currentSec >= start && currentSec < end;
+        const inWindow = !clip.muted && currentSec >= start && currentSec < end;
         const wasInWindow = prevSec >= start && prevSec < end;
 
         if (inWindow && (looped || !wasInWindow)) {
@@ -1369,6 +1407,9 @@ export default function App() {
     }
     clearArrangedAudio();
     setAudioAsset(null);
+    setNarratorOffsetSeconds(0);
+    setNarratorVolume(1);
+    setNarratorMuted(false);
     setAudioError(null);
   };
 
@@ -1416,9 +1457,27 @@ export default function App() {
     }
   };
 
+  const handleUpdateNarratorMix = (patch: {
+    offsetSeconds?: number;
+    volume?: number;
+    muted?: boolean;
+  }) => {
+    if (patch.offsetSeconds !== undefined) {
+      setNarratorOffsetSeconds(
+        Number(clampSfxStartSeconds(patch.offsetSeconds, timeline.totalSeconds).toFixed(2)),
+      );
+    }
+    if (patch.volume !== undefined) {
+      setNarratorVolume(clampVolume(patch.volume));
+    }
+    if (patch.muted !== undefined) {
+      setNarratorMuted(patch.muted);
+    }
+  };
+
   const handleUpdateSfxClip = (
     id: string,
-    patch: Partial<Pick<SfxAudioClip, 'startSeconds' | 'volume'>>,
+    patch: Partial<Pick<SfxAudioClip, 'startSeconds' | 'volume' | 'muted'>>,
   ) => {
     setSfxClips((prev) =>
       prev.map((clip) => {
@@ -1429,13 +1488,41 @@ export default function App() {
             : clip.startSeconds;
         const nextVolume =
           patch.volume !== undefined ? clampVolume(patch.volume) : clip.volume;
+        const nextMuted = patch.muted !== undefined ? patch.muted : Boolean(clip.muted);
         const sfxEl = sfxAudioRefs.current[id];
         if (sfxEl) {
           sfxEl.volume = nextVolume;
+          sfxEl.muted = nextMuted;
         }
-        return { ...clip, startSeconds: nextStart, volume: nextVolume };
+        return { ...clip, startSeconds: nextStart, volume: nextVolume, muted: nextMuted };
       }),
     );
+  };
+
+  const handleDuplicateSfxClip = (id: string) => {
+    if (isRendering) return;
+    setSfxClips((prev) => {
+      const source = prev.find((c) => c.id === id);
+      if (!source) return prev;
+      const newId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `sfx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      const clonedStart = Number(
+        clampSfxStartSeconds(
+          source.startSeconds + Math.min(1, source.asset.durationSeconds),
+          timeline.totalSeconds,
+        ).toFixed(2),
+      );
+      const clone: SfxAudioClip = {
+        id: newId,
+        asset: { ...source.asset },
+        startSeconds: clonedStart,
+        volume: source.volume,
+        muted: source.muted,
+      };
+      return [...prev, clone];
+    });
   };
 
   const handleRemoveSfxClip = (id: string) => {
@@ -1449,7 +1536,10 @@ export default function App() {
     setSfxClips((prev) => {
       const target = prev.find((c) => c.id === id);
       if (target) {
-        URL.revokeObjectURL(target.asset.url);
+        const stillUsed = prev.some((c) => c.id !== id && c.asset.url === target.asset.url);
+        if (!stillUsed) {
+          URL.revokeObjectURL(target.asset.url);
+        }
       }
       return prev.filter((c) => c.id !== id);
     });
@@ -1582,6 +1672,12 @@ export default function App() {
           effectiveAudioBufferRef.current,
           sfxClipsRef.current,
           enginePkgDuration,
+          48_000,
+          {
+            offsetSeconds: narratorOffsetRef.current,
+            volume: narratorVolumeRef.current,
+            muted: narratorMutedRef.current,
+          },
         );
         const output = await exportEnginePackageToMp4({
           client,
@@ -1663,6 +1759,12 @@ export default function App() {
         narratorBuffer,
         sfxClipsRef.current,
         snapshotTimeline.totalSeconds,
+        48_000,
+        {
+          offsetSeconds: narratorOffsetRef.current,
+          volume: narratorVolumeRef.current,
+          muted: narratorMutedRef.current,
+        },
       );
 
       const output = await renderStoryToMp4({
@@ -2782,6 +2884,7 @@ export default function App() {
       }
       mobileFit={isMobileMode}
       hideQualityControls={!isMobileMode}
+      hideSceneJumpControls={!isMobileMode}
       onTogglePlay={handleTogglePlay}
       onStepFrame={handleStepFrame}
       onScrubFrame={handleScrubFrame}
@@ -3038,6 +3141,7 @@ export default function App() {
       onRemoveSfxClip={handleRemoveSfxClip}
       onApplyArrangement={handleApplyAudioArrangement}
       onResetArrangement={handleResetAudioArrangement}
+      onOpenTimeline={() => setActivePage('timeline')}
     />
   );
 
@@ -3132,44 +3236,42 @@ export default function App() {
             isMobileMode ? 'max-w-lg px-3 gap-2' : 'max-w-[1440px] px-4 xl:px-6 gap-6'
           } mx-auto h-full flex items-center justify-between`}
         >
-          <a
-            href="#pratinjau"
-            onClick={
-              isMobileMode
-                ? (e) => {
-                    e.preventDefault();
-                    setMobileTab('pratinjau');
-                  }
-                : undefined
-            }
+          <button
+            type="button"
+            onClick={() => setActivePage('home')}
             className={`${
-              isMobileMode ? 'text-[13px] max-w-[168px] truncate' : 'text-base sm:text-lg'
-            } font-extrabold tracking-tight text-[#f3f4f6] whitespace-nowrap shrink-0`}
+              isMobileMode ? 'text-[13px] max-w-[152px] truncate' : 'text-base sm:text-lg'
+            } font-extrabold tracking-tight text-[#f3f4f6] hover:text-[#ffd23f] transition-colors whitespace-nowrap shrink-0 cursor-pointer`}
             style={{ fontFamily: 'var(--font-display)' }}
           >
             UsupStudioRendering
-          </a>
+          </button>
 
           {!isMobileMode && (
             <nav
               aria-label="Navigasi utama"
               className="hidden lg:flex items-center gap-6 text-sm font-medium text-[#9aa3ad]"
             >
-              <a
-                href={workspaceMode === 'auto' ? '#otomatis' : '#naskah'}
-                className="hover:text-[#f3f4f6] transition-colors whitespace-nowrap shrink-0"
+              <button
+                type="button"
+                data-testid="nav-home"
+                onClick={() => setActivePage('home')}
+                className={`transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activePage === 'home' ? 'text-[#ffd23f]' : 'hover:text-[#f3f4f6]'
+                }`}
               >
-                {workspaceMode === 'auto' ? 'Otomatis' : 'Naskah'}
-              </a>
-              <a href="#editor" className="hover:text-[#f3f4f6] transition-colors whitespace-nowrap shrink-0">
-                Editor JSON
-              </a>
-              <a href="#audio" className="hover:text-[#f3f4f6] transition-colors whitespace-nowrap shrink-0">
-                Audio
-              </a>
-              <a href="#render" className="hover:text-[#f3f4f6] transition-colors whitespace-nowrap shrink-0">
-                Render MP4
-              </a>
+                Beranda
+              </button>
+              <button
+                type="button"
+                data-testid="nav-studio"
+                onClick={() => setActivePage('studio')}
+                className={`transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activePage === 'studio' ? 'text-[#ffd23f]' : 'hover:text-[#f3f4f6]'
+                }`}
+              >
+                Studio
+              </button>
               <button
                 type="button"
                 onClick={() => setIsSettingsOpen(true)}
@@ -3181,6 +3283,22 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="btn-toggle-timeline-mode"
+              onClick={() =>
+                setActivePage((prev) => (prev === 'timeline' ? 'studio' : 'timeline'))
+              }
+              title={activePage === 'timeline' ? 'Kembali ke Studio' : 'Buka Editor Timeline Audio'}
+              className={`${isMobileMode ? 'min-h-[44px] px-2.5' : 'min-h-[38px] px-3'} inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg border text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                activePage === 'timeline'
+                  ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                  : 'bg-[#1c2026] border-[#2c323b] text-[#e5e7eb] hover:bg-[#262b33]'
+              }`}
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>{activePage === 'timeline' ? 'Studio' : 'Timeline'}</span>
+            </button>
             {isMobileMode && (
               <button
                 type="button"
@@ -3213,27 +3331,112 @@ export default function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => void bootstrapEngine()}
-              disabled={engineStatus === 'loading' || isRendering}
-              aria-label="Muat Ulang Mesin"
-              title="Muat Ulang Mesin"
-              className={`${isMobileMode ? 'min-h-[44px] px-2.5' : 'min-h-[38px] px-3'} inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-[#1c2026] border border-[#2c323b] text-xs font-semibold text-[#e5e7eb] hover:bg-[#262b33] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0`}
-            >
-              <RefreshCw
-                className={`w-3.5 h-3.5 ${engineStatus === 'loading' ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              {!isMobileMode && <span>Muat Ulang Mesin</span>}
-            </button>
+            {activePage === 'studio' && (
+              <button
+                type="button"
+                onClick={() => void bootstrapEngine()}
+                disabled={engineStatus === 'loading' || isRendering}
+                aria-label="Muat Ulang Mesin"
+                title="Muat Ulang Mesin"
+                className={`${isMobileMode ? 'min-h-[44px] px-2.5' : 'min-h-[38px] px-3'} inline-flex items-center justify-center gap-1.5 py-1.5 rounded-lg bg-[#1c2026] border border-[#2c323b] text-xs font-semibold text-[#e5e7eb] hover:bg-[#262b33] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0`}
+              >
+                <RefreshCw
+                  className={`w-3.5 h-3.5 ${engineStatus === 'loading' ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                {!isMobileMode && <span>Muat Ulang Mesin</span>}
+              </button>
+            )}
           </div>
         </div>
       </header>
 
-      {/* Single persistent workspace tree so #out, #skill-out, audio & sandbox never unmount on mode switch */}
+      {/* Dedicated Home Page */}
+      {activePage === 'home' && (
+        <HomePage
+          projects={projects}
+          activeProjectId={activeProject?.id ?? null}
+          activeEngineName={activeEnginePkg?.name ?? activeSkill?.name ?? 'Mesin Bawaan (WebGL2)'}
+          installedEngineCount={enginePackages.length}
+          installedSkillCount={skills.length}
+          hasNarratorAudio={Boolean(audioAsset)}
+          sfxCount={sfxClips.length}
+          onOpenStudio={() => setActivePage('studio')}
+          onOpenTimeline={() => setActivePage('timeline')}
+          onOpenRender={() => {
+            setActivePage('studio');
+            if (isMobileMode) {
+              setMobileTab('pratinjau');
+            } else {
+              window.setTimeout(() => {
+                document.getElementById('render')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }, 80);
+            }
+          }}
+          onSelectProject={(projectId) => {
+            handleSelectProject(projectId);
+            setActivePage('studio');
+          }}
+          onCreateProject={() => {
+            handleCreateProject(`Proyek ${projects.length + 1}`, '');
+            setActivePage('studio');
+          }}
+        />
+      )}
+
+      {/* Dedicated Full-Page Audio & SFX Timeline Editor */}
+      {activePage === 'timeline' && (
+        <TimelineEditorPage
+          projectTitle={activeProject?.title ?? (activeStory.judul || 'Proyek Tanpa Judul')}
+          timeline={timeline}
+          sceneLabels={
+            activeEnginePkg
+              ? enginePkgScenes.map((s) => s.label)
+              : activeStory.shots.map((_, i) => `Adegan ${i + 1}`)
+          }
+          currentFrame={currentFrame}
+          isPlaying={isPlaying}
+          isRendering={isRendering}
+          audioAsset={audioAsset}
+          effectiveAudioBuffer={effectiveAudioBuffer}
+          effectiveAudioDuration={effectiveAudioDuration}
+          isArranged={Boolean(arrangedBuffer)}
+          narratorOffsetSeconds={narratorOffsetSeconds}
+          narratorVolume={narratorVolume}
+          narratorMuted={narratorMuted}
+          isDecodingAudio={isDecodingAudio}
+          audioError={audioError}
+          sfxClips={sfxClips}
+          isDecodingSfx={isDecodingSfx}
+          sfxError={sfxError}
+          onBackToStudio={() => setActivePage('studio')}
+          onOpenRender={() => {
+            setActivePage('studio');
+            if (isMobileMode) {
+              setMobileTab('pratinjau');
+            } else {
+              window.setTimeout(() => {
+                document.getElementById('render')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              }, 80);
+            }
+          }}
+          onTogglePlay={handleTogglePlay}
+          onScrubFrame={handleScrubFrame}
+          onUploadNarrator={(file) => void handleUploadAudio(file)}
+          onRemoveNarrator={handleRemoveAudio}
+          onUpdateNarratorMix={handleUpdateNarratorMix}
+          onUploadSfx={(file) => void handleUploadSfx(file)}
+          onUpdateSfxClip={handleUpdateSfxClip}
+          onDuplicateSfxClip={handleDuplicateSfxClip}
+          onRemoveSfxClip={handleRemoveSfxClip}
+        />
+      )}
+
+      {/* Single persistent Studio workspace tree (kept mounted via hidden so #out, #skill-out, audio & sandbox never unmount) */}
       <main
-        className={`flex-1 w-full mx-auto ${
+        className={`${
+          activePage === 'studio' ? 'flex-1' : 'hidden'
+        } w-full mx-auto ${
           isMobileMode
             ? 'max-w-lg px-3 py-3 pb-24 space-y-3 overflow-x-hidden'
             : 'max-w-[1440px] px-4 xl:px-6 py-6 space-y-5'
@@ -3260,16 +3463,33 @@ export default function App() {
             }
           >
             {!isMobileMode && (
-              <PreviewQualityControls
-                previewSize={previewSize}
-                previewQuality={previewQuality}
-                previewFpsCap={previewFpsCap}
-                nativeFps={timeline.fps}
-                disabled={effectiveEngineStatus !== 'ready' || isRendering}
-                surface
-                onSelectPreviewQuality={handleSelectPreviewQuality}
-                onSelectPreviewFpsCap={setPreviewFpsCap}
-              />
+              <>
+                <PreviewQualityControls
+                  previewSize={previewSize}
+                  previewQuality={previewQuality}
+                  previewFpsCap={previewFpsCap}
+                  nativeFps={timeline.fps}
+                  disabled={effectiveEngineStatus !== 'ready' || isRendering}
+                  surface
+                  onSelectPreviewQuality={handleSelectPreviewQuality}
+                  onSelectPreviewFpsCap={setPreviewFpsCap}
+                />
+                <SceneJumpControls
+                  shots={activeStory.shots}
+                  sceneJumpItems={
+                    activeEnginePkg
+                      ? enginePkgScenes.map((s) => ({
+                          label: s.label,
+                          durationSeconds: s.durationSeconds,
+                        }))
+                      : undefined
+                  }
+                  activeShotIndex={activeShotIndex}
+                  disabled={effectiveEngineStatus !== 'ready' || isRendering}
+                  surface
+                  onSelectShot={handleSelectShot}
+                />
+              </>
             )}
             {projectPanelElement}
           </aside>
@@ -3371,7 +3591,7 @@ export default function App() {
         </div>
       </main>
 
-      {isMobileMode && (
+      {isMobileMode && activePage === 'studio' && (
         <MobileBottomNav activeTab={mobileTab} onSelectTab={setMobileTab} />
       )}
 

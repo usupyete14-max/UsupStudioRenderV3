@@ -25,6 +25,13 @@ export interface SfxAudioClip {
   asset: NarratorAudioAsset;
   startSeconds: number;
   volume: number;
+  muted?: boolean;
+}
+
+export interface NarratorMixOptions {
+  offsetSeconds?: number;
+  volume?: number;
+  muted?: boolean;
 }
 
 let aacPolyfillRegistered = false;
@@ -303,17 +310,20 @@ export function buildMixedAudioBuffer(
   sfxClips: SfxAudioClip[],
   totalDurationSeconds: number,
   fallbackSampleRate = 48_000,
+  narratorOptions?: NarratorMixOptions,
 ): AudioBuffer | null {
-  if (!narrationBuffer && sfxClips.length === 0) return null;
+  const effectiveNarratorBuffer = narratorOptions?.muted ? null : narrationBuffer;
+  const activeSfxClips = sfxClips.filter((c) => !c.muted && clampVolume(c.volume) > 0);
+  if (!effectiveNarratorBuffer && activeSfxClips.length === 0) return null;
 
   const sampleRate =
-    narrationBuffer?.sampleRate ??
-    sfxClips[0]?.asset.sampleRate ??
+    effectiveNarratorBuffer?.sampleRate ??
+    activeSfxClips[0]?.asset.sampleRate ??
     fallbackSampleRate;
 
   const maxChannels = Math.max(
-    narrationBuffer?.numberOfChannels ?? 0,
-    ...sfxClips.map((c) => c.asset.numberOfChannels),
+    effectiveNarratorBuffer?.numberOfChannels ?? 0,
+    ...activeSfxClips.map((c) => c.asset.numberOfChannels),
   );
   const numberOfChannels = Math.max(1, Math.min(2, maxChannels || 1));
   const totalSamples = Math.max(1, Math.round(totalDurationSeconds * sampleRate));
@@ -329,18 +339,22 @@ export function buildMixedAudioBuffer(
     () => new Float32Array(totalSamples),
   );
 
-  if (narrationBuffer) {
+  const narratorVol = clampVolume(narratorOptions?.volume ?? 1);
+  if (effectiveNarratorBuffer && narratorVol > 0) {
+    const narratorStartSec = clampSfxStartSeconds(
+      narratorOptions?.offsetSeconds ?? 0,
+      totalDurationSeconds,
+    );
+    const narratorStartSample = Math.max(0, Math.round(narratorStartSec * sampleRate));
     for (let ch = 0; ch < numberOfChannels; ch++) {
-      const srcCh = Math.min(ch, narrationBuffer.numberOfChannels - 1);
-      const srcData = narrationBuffer.getChannelData(srcCh);
-      const fitted = copySamplesToTargetLength(srcData, totalSamples);
-      channelBuffers[ch].set(fitted, 0);
+      const srcCh = Math.min(ch, effectiveNarratorBuffer.numberOfChannels - 1);
+      const srcData = effectiveNarratorBuffer.getChannelData(srcCh);
+      mixAudioTracksToChannel(channelBuffers[ch], srcData, narratorStartSample, narratorVol);
     }
   }
 
-  for (const clip of sfxClips) {
+  for (const clip of activeSfxClips) {
     const vol = clampVolume(clip.volume);
-    if (vol <= 0) continue;
     const startSec = clampSfxStartSeconds(clip.startSeconds, totalDurationSeconds);
     const startSample = Math.max(0, Math.round(startSec * sampleRate));
     const sfxBuf = clip.asset.buffer;
