@@ -98,21 +98,27 @@ const PROVIDER_CONFIGS: readonly ProviderStaticConfig[] = [
     id: 'groq',
     label: 'Groq',
     envVarName: 'GROQ_API_KEY',
-    defaultModel: 'llama-3.3-70b-versatile',
+    defaultModel: 'openai/gpt-oss-120b',
     visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
     endpoint: 'https://api.groq.com/openai/v1/chat/completions',
     supportsVision: true,
     models: [
       {
-        id: 'llama-3.3-70b-versatile',
-        label: 'Llama 3.3 70B Versatile (Groq)',
-        description: 'Sangat cepat untuk rencana adegan dan penulisan JSON.',
+        id: 'openai/gpt-oss-120b',
+        label: 'GPT-OSS 120B (Groq — Disarankan)',
+        description: 'Pengganti resmi Llama 3.3 70B di Groq, kuat untuk rencana & JSON.',
+        supportsVision: false,
+      },
+      {
+        id: 'openai/gpt-oss-20b',
+        label: 'GPT-OSS 20B (Groq — Cepat)',
+        description: 'Sangat cepat dan hemat kuota untuk naskah pendek & VO.',
         supportsVision: false,
       },
       {
         id: 'meta-llama/llama-4-scout-17b-16e-instruct',
         label: 'Llama 4 Scout Vision (Groq)',
-        description: 'Cepat dan mendukung pemeriksaan gambar hasil adegan.',
+        description: 'Mendukung pemeriksaan gambar hasil adegan.',
         supportsVision: true,
       },
     ],
@@ -217,8 +223,16 @@ export function sanitizeModelIdForProvider(
   if (!trimmed || trimmed.length > 100 || !MODEL_ID_RE.test(trimmed)) {
     return fallback;
   }
-  // If vision is required on Groq and caller picked text-only default model, upgrade to visionModel
-  if (requireVision && provider === 'groq' && trimmed === 'llama-3.3-70b-versatile') {
+  // Auto-upgrade retired Groq model llama-3.3-70b-versatile (shut down Aug 2026) to active replacement
+  if (provider === 'groq' && trimmed === 'llama-3.3-70b-versatile') {
+    return requireVision ? cfg.visionModel : cfg.defaultModel;
+  }
+  // If vision is required on Groq and caller picked a text-only model, upgrade to visionModel
+  if (
+    requireVision &&
+    provider === 'groq' &&
+    (trimmed === 'openai/gpt-oss-120b' || trimmed === 'openai/gpt-oss-20b')
+  ) {
     return cfg.visionModel;
   }
   if (
@@ -318,6 +332,10 @@ export function buildAttemptPlan(
     if (provider === 'gemini' && chosenModel !== DEFAULT_GEMINI_MODEL) {
       pushUnique('gemini', DEFAULT_GEMINI_MODEL);
     }
+    // For Groq, add fast gpt-oss-20b fallback when not requiring vision
+    if (provider === 'groq' && !requireVision && chosenModel !== 'openai/gpt-oss-20b') {
+      pushUnique('groq', 'openai/gpt-oss-20b');
+    }
   }
 
   return attempts;
@@ -337,28 +355,34 @@ export function formatUpstreamError(
       message: `${label} sedang padat/sibuk sementara (503). Coba lagi beberapa saat atau gunakan model/AI lain.`,
     };
   }
+  if (status === 402 || /insufficient[_ ]?(?:balance|credits|funds|quota)/i.test(cleanMsg)) {
+    return {
+      status: 402,
+      message: `Kredit/saldo ${label} tidak cukup (402). Di OpenRouter Anda bisa menekan "Muat Model" di Pengaturan lalu pilih model berakhiran :free.`,
+    };
+  }
   if (status === 429 || /RESOURCE_EXHAUSTED|rate[_ ]?limit|quota/i.test(cleanMsg)) {
     return {
       status: 429,
-      message: `Kuota/batas permintaan ${label} terlampaui (429). Tunggu sebentar atau periksa Settings > Secrets.`,
+      message: `Kuota/batas permintaan ${label} terlampaui (429). Tunggu sebentar atau ganti model/penyedia di Pengaturan.`,
     };
   }
   if (status === 401 || status === 403 || /PERMISSION_DENIED|UNAUTHORIZED|invalid_api_key/i.test(cleanMsg)) {
     return {
       status: status === 401 ? 401 : 403,
-      message: `API key ${label} tidak valid atau akses ditolak (${status}). Periksa kembali di Settings > Secrets.`,
+      message: `API key ${label} tidak valid atau akses ditolak (${status}). Periksa kembali key Anda di Pengaturan.`,
     };
   }
   if (status === 400 && /api[_ ]?key/i.test(cleanMsg)) {
     return {
       status: 400,
-      message: `API key ${label} pada server tidak valid. Periksa kembali di Settings > Secrets.`,
+      message: `API key ${label} tidak valid. Periksa kembali key Anda di Pengaturan.`,
     };
   }
-  if (status === 404 || /NOT_FOUND/i.test(cleanMsg)) {
+  if (status === 404 || /NOT_FOUND|decommissioned|no longer supported|model_not_found/i.test(cleanMsg)) {
     return {
       status: 404,
-      message: `Model ${label} tidak ditemukan (404): ${cleanMsg.slice(0, 180)}`,
+      message: `Model ${label} tidak ditemukan atau sudah dihentikan (404). Buka Pengaturan lalu klik "Muat Model" untuk memilih model aktif.`,
     };
   }
   const safeStatus = status >= 400 && status <= 599 ? status : 500;
@@ -547,21 +571,34 @@ async function callOpenAICompatible(
       ]
     : req.prompt;
 
-  let response: Response;
-  try {
-    response = await fetchImpl(cfg.endpoint, {
+  const sendOpenAiRequest = async (includeJsonFormat: boolean): Promise<Response> => {
+    const bodyObj: Record<string, unknown> = {
+      model,
+      messages: [
+        { role: 'system', content: req.systemInstruction },
+        { role: 'user', content: userContent },
+      ],
+    };
+    if (includeJsonFormat) {
+      bodyObj.response_format = { type: 'json_object' };
+    }
+    return fetchImpl(cfg.endpoint, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        model,
-        response_format: { type: 'json_object' },
-        messages: [
-          { role: 'system', content: req.systemInstruction },
-          { role: 'user', content: userContent },
-        ],
-      }),
+      body: JSON.stringify(bodyObj),
       signal: AbortSignal.timeout(req.timeoutMs ?? 55_000),
     });
+  };
+
+  let response: Response;
+  try {
+    response = await sendOpenAiRequest(true);
+    if (response.status === 400) {
+      const firstBody = await response.clone().text().catch(() => '');
+      if (/response_format|json_object|json mode|structured/i.test(firstBody)) {
+        response = await sendOpenAiRequest(false);
+      }
+    }
   } catch (err) {
     const status = getErrorStatus(err);
     const rawMsg = err instanceof Error ? err.message : String(err);
@@ -589,9 +626,17 @@ async function callOpenAICompatible(
   }
 
   const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }>; reasoning?: string } }>;
   };
-  const text = payload?.choices?.[0]?.message?.content ?? '';
+  const rawContent = payload?.choices?.[0]?.message?.content;
+  const text =
+    typeof rawContent === 'string'
+      ? rawContent
+      : Array.isArray(rawContent)
+        ? rawContent
+            .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+            .join('')
+        : '';
   if (!text.trim()) {
     throw new AiProviderError(
       provider,

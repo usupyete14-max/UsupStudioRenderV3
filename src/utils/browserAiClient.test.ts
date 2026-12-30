@@ -6,10 +6,17 @@ import {
   isStaticBackendDetected,
   isStaticHostResponse,
   listGeminiModelsDirect,
+  listProviderModelsDirect,
   resetStaticBackendDetectedForTests,
   STATIC_HOST_NO_KEY_MESSAGE,
 } from './browserAiClient';
-import { fetchAiProviders, formatApiError } from './geminiStory';
+import {
+  extractJsonText,
+  fetchAiProviders,
+  formatApiError,
+  GEMINI_MODEL_STORAGE,
+  loadSavedModel,
+} from './geminiStory';
 import { runAutoModePipeline } from './autoMode';
 import { generateVoScript } from './voScript';
 
@@ -26,6 +33,12 @@ describe('static host detection & error formatting', () => {
     assert.equal(msg, STATIC_HOST_NO_KEY_MESSAGE);
     assert.ok(!msg.includes('<html'), 'must not contain raw HTML tags');
     assert.ok(!msg.includes('<h1>'), 'must not contain raw heading tags');
+  });
+
+  it('gives clear guidance for HTTP 402 credit errors and strips think tags in extractJsonText', () => {
+    assert.match(formatApiError(402, ''), /402|:free/);
+    const raw = '<think>planning...</think>\nHasil:\n```json\n{"judul":"Nara"}\n```';
+    assert.equal(extractJsonText(raw), '{"judul":"Nara"}');
   });
 
   it('distinguishes static host HTML responses from real JSON API errors', () => {
@@ -58,10 +71,31 @@ describe('static host detection & error formatting', () => {
 });
 
 describe('buildDirectAttemptPlan', () => {
-  it('automatically switches Groq text model to vision model when requireVision is true', () => {
+  it('auto-upgrades retired Groq llama-3.3-70b-versatile to gpt-oss-120b (text) with gpt-oss-20b fallback', () => {
     const plan = buildDirectAttemptPlan(
       'groq',
       'llama-3.3-70b-versatile',
+      { groq: 'gsk_test', gemini: 'AIza_test' },
+      false,
+    );
+    assert.equal(plan[0].provider, 'groq');
+    assert.equal(plan[0].model, 'openai/gpt-oss-120b');
+    assert.equal(plan[1].provider, 'groq');
+    assert.equal(plan[1].model, 'openai/gpt-oss-20b');
+    assert.ok(plan.some((p) => p.provider === 'gemini'));
+
+    const fakeStorage = {
+      getItem: (k: string) => (k === GEMINI_MODEL_STORAGE ? 'llama-3.3-70b-versatile' : null),
+      setItem: () => {},
+      removeItem: () => {},
+    };
+    assert.equal(loadSavedModel(fakeStorage), 'openai/gpt-oss-120b');
+  });
+
+  it('automatically switches Groq text model to vision model when requireVision is true', () => {
+    const plan = buildDirectAttemptPlan(
+      'groq',
+      'openai/gpt-oss-120b',
       { groq: 'gsk_test', gemini: 'AIza_test' },
       true,
     );
@@ -71,7 +105,7 @@ describe('buildDirectAttemptPlan', () => {
   });
 
   it('returns empty array when no browser API keys are provided', () => {
-    const plan = buildDirectAttemptPlan('groq', 'llama-3.3-70b-versatile', {});
+    const plan = buildDirectAttemptPlan('groq', 'openai/gpt-oss-120b', {});
     assert.deepEqual(plan, []);
   });
 });
@@ -124,7 +158,7 @@ describe('direct browser AI execution on GitHub Pages', () => {
       {
         script: 'Nara menolong kunang-kunang.',
         provider: 'groq',
-        model: 'llama-3.3-70b-versatile',
+        model: 'openai/gpt-oss-120b',
       },
       { groq: 'gsk_demo_123' },
       mockFetch,
@@ -139,6 +173,31 @@ describe('direct browser AI execution on GitHub Pages', () => {
     if (res.ok) {
       assert.equal(res.payload.providerUsed, 'groq');
       assert.equal(res.payload.directBrowser, true);
+    }
+  });
+
+  it('extracts OpenRouter array message content parts cleanly', async () => {
+    const res = await dispatchStaticAiEndpoint(
+      '/api/ai/auto/study',
+      { script: 'Nara menolong kunang-kunang.', provider: 'openrouter', model: 'openai/gpt-4o-mini' },
+      { openrouter: 'sk-or-demo' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: [{ type: 'text', text: '{"judul":"Lentera Nara"}' }],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    assert.equal(res.ok, true);
+    if (res.ok) {
+      assert.equal(res.payload.text, '{"judul":"Lentera Nara"}');
     }
   });
 
@@ -177,8 +236,8 @@ describe('direct browser AI execution on GitHub Pages', () => {
     assert.match(capturedUrl, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-3\.5-flash-lite:generateContent\?key=AIza_demo/);
   });
 
-  it('lists Gemini models directly via REST API for Pengaturan on GitHub Pages', async () => {
-    const res = await listGeminiModelsDirect('AIza_demo', async () => {
+  it('lists Gemini, Groq, and OpenRouter models directly with :free and gpt-oss prioritized', async () => {
+    const geminiRes = await listGeminiModelsDirect('AIza_demo', async () => {
       return new Response(
         JSON.stringify({
           models: [
@@ -197,10 +256,47 @@ describe('direct browser AI execution on GitHub Pages', () => {
         { status: 200, headers: { 'content-type': 'application/json' } },
       );
     });
-    assert.equal(res.ok, true);
-    if (res.ok) {
-      assert.equal(res.models.length, 1);
-      assert.equal(res.models[0].id, 'gemini-3.5-flash-lite');
+    assert.equal(geminiRes.ok, true);
+    if (geminiRes.ok) {
+      assert.equal(geminiRes.models.length, 1);
+      assert.equal(geminiRes.models[0].id, 'gemini-3.5-flash-lite');
+    }
+
+    const groqRes = await listProviderModelsDirect('groq', 'gsk_demo', async () => {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'whisper-large-v3', active: true },
+            { id: 'openai/gpt-oss-20b', active: true },
+            { id: 'openai/gpt-oss-120b', active: true },
+            { id: 'meta-llama/llama-4-scout-17b-16e-instruct', active: true },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    assert.equal(groqRes.ok, true);
+    if (groqRes.ok) {
+      assert.equal(groqRes.models[0].id, 'openai/gpt-oss-120b');
+      assert.equal(groqRes.models[1].id, 'openai/gpt-oss-20b');
+      assert.ok(!groqRes.models.some((m) => m.id.includes('whisper')));
+    }
+
+    const orRes = await listProviderModelsDirect('openrouter', '', async () => {
+      return new Response(
+        JSON.stringify({
+          data: [
+            { id: 'openai/gpt-4o-mini', name: 'GPT-4o Mini', pricing: { prompt: '0.0001', completion: '0.0004' } },
+            { id: 'google/gemma-3-27b-it:free', name: 'Gemma 3 27B', pricing: { prompt: '0', completion: '0' } },
+          ],
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } },
+      );
+    });
+    assert.equal(orRes.ok, true);
+    if (orRes.ok) {
+      assert.equal(orRes.models[0].id, 'google/gemma-3-27b-it:free');
+      assert.match(orRes.models[0].label, /Gratis/);
     }
   });
 
@@ -228,7 +324,6 @@ describe('direct browser AI execution on GitHub Pages', () => {
       const url = typeof input === 'string' ? input : input.toString();
       calls.push(url);
 
-      // Simulate GitHub Pages nginx rejecting /api/* POST with 405 HTML
       if (url.startsWith('/api/ai/')) {
         return new Response(GITHUB_PAGES_405_HTML, {
           status: 405,
@@ -236,7 +331,6 @@ describe('direct browser AI execution on GitHub Pages', () => {
         });
       }
 
-      // Direct Groq calls
       if (url === 'https://api.groq.com/openai/v1/chat/completions') {
         const directIndex = calls.filter((c) => c === url).length;
         const content =
@@ -263,7 +357,6 @@ describe('direct browser AI execution on GitHub Pages', () => {
     });
 
     assert.equal(result.ok, true);
-    // Only the VERY first call hit /api/ai/auto/study; stages 2 & 3 went straight to Groq!
     assert.equal(calls.filter((c) => c.startsWith('/api/ai/')).length, 1);
     assert.equal(
       calls.filter((c) => c === 'https://api.groq.com/openai/v1/chat/completions').length,
@@ -302,7 +395,7 @@ describe('direct browser AI execution on GitHub Pages', () => {
     const res = await generateVoScript({
       script: 'Malam itu Nara menyalakan lentera kecilnya.',
       provider: 'groq',
-      model: 'llama-3.3-70b-versatile',
+      model: 'openai/gpt-oss-120b',
       userApiKeys: { groq: 'gsk_phone_key' },
       fetchImpl: mockFetch,
     });

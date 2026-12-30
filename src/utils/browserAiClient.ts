@@ -84,10 +84,10 @@ const DIRECT_PROVIDER_META: Record<DirectAiProviderId, DirectProviderMeta> = {
   groq: {
     id: 'groq',
     label: 'Groq',
-    defaultModel: 'llama-3.3-70b-versatile',
+    defaultModel: 'openai/gpt-oss-120b',
     visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
     endpoint: 'https://api.groq.com/openai/v1/chat/completions',
-    nonVisionModels: ['llama-3.3-70b-versatile'],
+    nonVisionModels: ['llama-3.3-70b-versatile', 'openai/gpt-oss-120b', 'openai/gpt-oss-20b'],
   },
   openai: {
     id: 'openai',
@@ -175,6 +175,10 @@ function sanitizeDirectProvider(value: unknown): DirectAiProviderId {
 function normalizeModelId(provider: DirectAiProviderId, model: unknown, requireVision: boolean): string {
   const meta = DIRECT_PROVIDER_META[provider];
   const raw = typeof model === 'string' ? model.trim().replace(/^models\//, '') : '';
+  // Auto-upgrade retired Groq model llama-3.3-70b-versatile (shut down Aug 2026)
+  if (provider === 'groq' && raw === 'llama-3.3-70b-versatile') {
+    return requireVision ? meta.visionModel : meta.defaultModel;
+  }
   const chosen = raw || (requireVision ? meta.visionModel : meta.defaultModel);
   if (requireVision && meta.nonVisionModels.includes(chosen)) {
     return meta.visionModel;
@@ -206,6 +210,10 @@ export function buildDirectAttemptPlan(
     if (preferredProvider === 'gemini' && primaryModel !== 'gemini-3.5-flash-lite') {
       push('gemini', 'gemini-3.5-flash-lite');
     }
+    // If Groq primary text model fails (e.g. 404/429), fall back to fast gpt-oss-20b
+    if (preferredProvider === 'groq' && !requireVision && primaryModel !== 'openai/gpt-oss-20b') {
+      push('groq', 'openai/gpt-oss-20b');
+    }
     const meta = DIRECT_PROVIDER_META[preferredProvider];
     if (requireVision && primaryModel !== meta.visionModel) {
       push(preferredProvider, meta.visionModel);
@@ -231,11 +239,17 @@ function formatDirectError(providerLabel: string, status: number, rawDetail: str
   if (status === 401 || status === 403 || lower.includes('invalid api key') || lower.includes('api_key_invalid')) {
     return `API key ${providerLabel} tidak valid atau ditolak (${status}). Periksa kembali key Anda di Pengaturan.`;
   }
+  if (status === 402 || /insufficient[_ ]?(?:balance|credits|funds|quota)/i.test(lower)) {
+    return `Kredit/saldo ${providerLabel} tidak cukup (402). Di OpenRouter Anda bisa menekan "Muat Model" di Pengaturan lalu pilih model berakhiran :free.`;
+  }
   if (status === 429 || lower.includes('rate limit') || lower.includes('quota')) {
     return `Kuota / batas permintaan ${providerLabel} terlampaui (429). Tunggu sebentar atau ganti model/penyedia di Pengaturan.`;
   }
-  if (status === 404 || lower.includes('model not found') || lower.includes('does not exist')) {
-    return `Model ${providerLabel} tidak ditemukan (404). Pilih model lain di Pengaturan.`;
+  if (
+    status === 404 ||
+    /model not found|model_not_found|does not exist|decommissioned|no longer supported/i.test(lower)
+  ) {
+    return `Model ${providerLabel} tidak ditemukan atau sudah dihentikan (404). Buka Pengaturan lalu klik "Muat Model" untuk memilih model aktif.`;
   }
   if (status === 503 || status === 529 || lower.includes('overloaded')) {
     return `Server ${providerLabel} sedang padat (${status}). Coba lagi sebentar atau pilih penyedia lain di Pengaturan.`;
@@ -486,9 +500,19 @@ async function callOpenAICompatibleDirect(
   }
 
   const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{
+      message?: { content?: string | Array<{ type?: string; text?: string }> };
+    }>;
   };
-  const text = payload?.choices?.[0]?.message?.content ?? '';
+  const rawContent = payload?.choices?.[0]?.message?.content;
+  const text =
+    typeof rawContent === 'string'
+      ? rawContent
+      : Array.isArray(rawContent)
+        ? rawContent
+            .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+            .join('')
+        : '';
   if (!text.trim()) {
     throw new DirectProviderError(502, `${meta.label} tidak mengembalikan teks JSON.`);
   }
@@ -852,5 +876,122 @@ export async function listGeminiModelsDirect(
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err);
     return { ok: false, message: formatDirectError('Gemini', 0, rawMsg) };
+  }
+}
+
+const OPENAI_MODELS_ENDPOINTS: Record<Exclude<DirectAiProviderId, 'gemini'>, string> = {
+  groq: 'https://api.groq.com/openai/v1/models',
+  openrouter: 'https://openrouter.ai/api/v1/models',
+  openai: 'https://api.openai.com/v1/models',
+};
+
+const EXCLUDE_OPENAI_MODEL_RE =
+  /(whisper|embed|tts|transcribe|moderation|dall-e|sora|audio|guard|rerank|realtime|search|babbage|davinci)/i;
+
+export async function listProviderModelsDirect(
+  provider: DirectAiProviderId,
+  apiKey: string,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+): Promise<{ ok: true; models: DirectModelOption[] } | { ok: false; message: string }> {
+  if (provider === 'gemini') {
+    return listGeminiModelsDirect(apiKey, fetchImpl, signal);
+  }
+  const meta = DIRECT_PROVIDER_META[provider];
+  const cleanKey = apiKey.trim();
+  if (!cleanKey && provider !== 'openrouter') {
+    return {
+      ok: false,
+      message: `Isi API key ${meta.label} terlebih dahulu untuk memuat daftar model.`,
+    };
+  }
+
+  const headers: Record<string, string> = {};
+  if (cleanKey) {
+    headers.Authorization = `Bearer ${cleanKey}`;
+  }
+  if (provider === 'openrouter') {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      headers['HTTP-Referer'] = window.location.origin;
+    }
+    headers['X-Title'] = 'Studio Cerita 9:16';
+  }
+
+  try {
+    const response = await fetchImpl(OPENAI_MODELS_ENDPOINTS[provider], {
+      method: 'GET',
+      headers,
+      signal,
+    });
+    if (!response.ok) {
+      const rawBody = await response.text().catch(() => '');
+      return {
+        ok: false,
+        message: formatDirectError(meta.label, response.status, extractApiErrorDetail(rawBody)),
+      };
+    }
+    const payload = (await response.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        description?: string;
+        active?: boolean;
+        pricing?: { prompt?: string; completion?: string };
+        architecture?: { modality?: string };
+      }>;
+    };
+    const rawItems = Array.isArray(payload.data) ? payload.data : [];
+    const seen = new Set<string>();
+    const models: DirectModelOption[] = [];
+
+    for (const item of rawItems) {
+      const id = (item.id ?? '').trim();
+      if (!id || seen.has(id)) continue;
+      if (item.active === false) continue;
+      if (EXCLUDE_OPENAI_MODEL_RE.test(id)) continue;
+      seen.add(id);
+
+      const isFree =
+        id.endsWith(':free') ||
+        (item.pricing?.prompt === '0' && item.pricing?.completion === '0');
+      const supportsVision =
+        /vision|scout|maverick|gpt-4o|gpt-4\.1|gemini|claude|llava|pixtral|qwen.*vl/i.test(id) ||
+        Boolean(item.architecture?.modality?.includes('image'));
+      const baseLabel = item.name?.trim() || id;
+      models.push({
+        id,
+        label: isFree && !baseLabel.toLowerCase().includes('free') ? `${baseLabel} (Gratis)` : baseLabel,
+        description:
+          item.description?.trim().slice(0, 110) ||
+          (isFree ? 'Model gratis aktif.' : `Model aktif di ${meta.label}.`),
+        supportsVision,
+      });
+    }
+
+    // Put OpenRouter :free models & Groq gpt-oss / vision models at the top for easy discovery
+    models.sort((a, b) => {
+      const score = (m: DirectModelOption) => {
+        if (provider === 'openrouter' && (m.id.endsWith(':free') || m.label.includes('(Gratis)'))) return 0;
+        if (provider === 'groq' && m.id === 'openai/gpt-oss-120b') return 0;
+        if (provider === 'groq' && m.id === 'openai/gpt-oss-20b') return 1;
+        if (provider === 'groq' && m.supportsVision) return 2;
+        if (provider === 'openai' && m.id === 'gpt-4o-mini') return 0;
+        if (provider === 'openai' && m.id === 'gpt-4o') return 1;
+        return 5;
+      };
+      return score(a) - score(b) || a.id.localeCompare(b.id);
+    });
+
+    const capped = models.slice(0, 120);
+    if (capped.length === 0) {
+      return {
+        ok: false,
+        message: `Tidak ada model teks aktif yang ditemukan di ${meta.label}.`,
+      };
+    }
+    return { ok: true, models: capped };
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    return { ok: false, message: formatDirectError(meta.label, 0, rawMsg) };
   }
 }

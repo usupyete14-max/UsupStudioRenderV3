@@ -12,6 +12,7 @@ import {
   isStaticBackendDetected,
   isStaticHostResponse,
   listGeminiModelsDirect,
+  listProviderModelsDirect,
   markStaticBackendDetected,
   STATIC_HOST_NO_KEY_MESSAGE,
   stripHtmlToText,
@@ -121,20 +122,26 @@ export const DEFAULT_AI_PROVIDERS: readonly AiProviderInfo[] = [
     id: 'groq',
     label: 'Groq',
     configured: false,
-    defaultModel: 'llama-3.3-70b-versatile',
+    defaultModel: 'openai/gpt-oss-120b',
     visionModel: 'meta-llama/llama-4-scout-17b-16e-instruct',
     supportsVision: true,
     models: [
       {
-        id: 'llama-3.3-70b-versatile',
-        label: 'Llama 3.3 70B Versatile (Groq)',
-        description: 'Sangat cepat untuk rencana adegan dan penulisan JSON.',
+        id: 'openai/gpt-oss-120b',
+        label: 'GPT-OSS 120B (Groq — Disarankan)',
+        description: 'Pengganti resmi Llama 3.3 70B di Groq, kuat untuk rencana & JSON.',
+        supportsVision: false,
+      },
+      {
+        id: 'openai/gpt-oss-20b',
+        label: 'GPT-OSS 20B (Groq — Cepat)',
+        description: 'Sangat cepat dan hemat kuota untuk naskah pendek & VO.',
         supportsVision: false,
       },
       {
         id: 'meta-llama/llama-4-scout-17b-16e-instruct',
         label: 'Llama 4 Scout Vision (Groq)',
-        description: 'Cepat dan mendukung pemeriksaan gambar hasil adegan.',
+        description: 'Mendukung pemeriksaan gambar hasil adegan.',
         supportsVision: true,
       },
     ],
@@ -214,6 +221,9 @@ export function loadSavedModel(storage: StorageLike | null = getBrowserStorage()
   if (!storage) return DEFAULT_GEMINI_MODEL;
   try {
     const raw = (storage.getItem(GEMINI_MODEL_STORAGE) ?? '').trim().replace(/^models\//, '');
+    if (raw === 'llama-3.3-70b-versatile') {
+      return 'openai/gpt-oss-120b';
+    }
     if (raw) {
       return raw;
     }
@@ -346,12 +356,19 @@ export function buildUserKeyHeaders(userApiKeys?: UserApiKeyMap): Record<string,
 }
 
 export function extractJsonText(raw: string): string {
-  const trimmed = raw.trim();
-  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
-  if (fenced) {
-    return fenced[1].trim();
+  // Remove reasoning blocks (e.g. <think>...</think>) emitted by some open-weight reasoning models
+  const withoutThink = raw.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+  const fenced = withoutThink.match(/```(?:json)?\s*([\s\S]*?)\s*```/i);
+  const candidate = fenced ? fenced[1].trim() : withoutThink;
+  if (candidate.startsWith('{') || candidate.startsWith('[')) {
+    return candidate;
   }
-  return trimmed;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1).trim();
+  }
+  return candidate;
 }
 
 export function formatApiError(status: number, rawBody: string): string {
@@ -387,14 +404,17 @@ export function formatApiError(status: number, rawBody: string): string {
   if (status === 405) {
     return STATIC_HOST_NO_KEY_MESSAGE;
   }
+  if (status === 402) {
+    return 'Kredit/saldo penyedia AI tidak cukup (402). Di OpenRouter tekan "Muat model" di Pengaturan lalu pilih model berakhiran :free.';
+  }
   if (status === 503) {
     return 'Server AI sedang padat/sibuk sementara (503). Coba lagi atau pilih penyedia/model lain di Pengaturan.';
   }
   if (status === 404) {
-    return 'Model AI tidak ditemukan (404). Buka Pengaturan untuk memilih model lain.';
+    return 'Model AI tidak ditemukan atau sudah dihentikan (404). Buka Pengaturan lalu klik "Muat model" untuk memilih model aktif.';
   }
   if (status === 429) {
-    return 'Kuota AI terlampaui (429). Tunggu sebentar atau periksa Settings > Secrets.';
+    return 'Kuota AI terlampaui (429). Tunggu sebentar atau ganti model/penyedia di Pengaturan.';
   }
   return `Permintaan ke server gagal (${status}).`;
 }
@@ -542,6 +562,77 @@ export async function fetchAvailableGeminiModels(
   }
 
   return { ok: true, models: rawModels };
+}
+
+export const AI_MODELS_ENDPOINT = '/api/ai/models';
+
+export async function fetchProviderModels(
+  provider: AiProviderId,
+  fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
+  userApiKeys?: UserApiKeyMap,
+): Promise<{ ok: true; models: GeminiModelOption[] } | { ok: false; message: string }> {
+  if (provider === 'gemini') {
+    return fetchAvailableGeminiModels(fetchImpl, signal, userApiKeys);
+  }
+  const browserKey = userApiKeys?.[provider]?.trim() ?? '';
+  if (isStaticBackendDetected() && (browserKey || provider === 'openrouter')) {
+    return listProviderModelsDirect(provider, browserKey, fetchImpl, signal);
+  }
+
+  let response: Response;
+  try {
+    const extraHeaders = buildUserKeyHeaders(userApiKeys);
+    response = await fetchImpl(`${AI_MODELS_ENDPOINT}?provider=${encodeURIComponent(provider)}`, {
+      method: 'GET',
+      ...(Object.keys(extraHeaders).length > 0 ? { headers: extraHeaders } : {}),
+      signal,
+    });
+  } catch (err) {
+    if (browserKey || provider === 'openrouter') {
+      return listProviderModelsDirect(provider, browserKey, fetchImpl, signal);
+    }
+    return {
+      ok: false,
+      message:
+        err instanceof Error
+          ? `Gagal mengambil daftar model: ${err.message}`
+          : 'Gagal mengambil daftar model.',
+    };
+  }
+
+  const contentType = response.headers?.get?.('content-type') ?? '';
+  if (!response.ok) {
+    const bodyText = await response.text().catch(() => '');
+    if (isStaticHostResponse(response.status, contentType, bodyText)) {
+      markStaticBackendDetected();
+      if (browserKey || provider === 'openrouter') {
+        return listProviderModelsDirect(provider, browserKey, fetchImpl, signal);
+      }
+      return { ok: false, message: STATIC_HOST_NO_KEY_MESSAGE };
+    }
+    return { ok: false, message: formatApiError(response.status, bodyText) };
+  }
+
+  const rawText = await response.text().catch(() => '');
+  if (isStaticHostResponse(response.status, contentType, rawText)) {
+    markStaticBackendDetected();
+    if (browserKey || provider === 'openrouter') {
+      return listProviderModelsDirect(provider, browserKey, fetchImpl, signal);
+    }
+    return { ok: false, message: STATIC_HOST_NO_KEY_MESSAGE };
+  }
+
+  try {
+    const payload = JSON.parse(rawText) as { models?: GeminiModelOption[] };
+    const list = Array.isArray(payload.models) ? payload.models : [];
+    if (list.length === 0) {
+      return { ok: false, message: 'Tidak ada model aktif ditemukan untuk penyedia ini.' };
+    }
+    return { ok: true, models: list };
+  } catch {
+    return { ok: false, message: 'Respons daftar model tidak valid.' };
+  }
 }
 
 export interface VisualReviewChange {

@@ -251,6 +251,122 @@ app.get('/api/gemini/models', async (req: Request, res: Response) => {
   }
 });
 
+// Lists active models for any supported provider (groq, openrouter, openai, gemini)
+app.get('/api/ai/models', async (req: Request, res: Response) => {
+  const provider = sanitizeProviderId(req.query.provider);
+  const env = resolveRequestEnv(req, provider);
+
+  if (provider === 'gemini') {
+    const ai = getGeminiClient(env);
+    if (!ai) {
+      res.status(503).json({
+        error: { message: 'API key Gemini belum diisi di Pengaturan ataupun Settings > Secrets.' },
+      });
+      return;
+    }
+    try {
+      const pager = await ai.models.list();
+      const models: Array<{ id: string; label: string; description: string; supportsVision?: boolean }> = [];
+      const seen = new Set<string>();
+      for await (const rawModel of pager) {
+        const mapped = mapModelItem(rawModel);
+        if (mapped && !seen.has(mapped.id)) {
+          seen.add(mapped.id);
+          models.push({ ...mapped, supportsVision: true });
+        }
+        if (models.length >= 100) break;
+      }
+      res.json({ models });
+    } catch (err) {
+      const rawStatus =
+        typeof err === 'object' && err !== null && typeof (err as Record<string, unknown>).status === 'number'
+          ? ((err as Record<string, unknown>).status as number)
+          : 500;
+      const formatted = formatUpstreamError('gemini', rawStatus, err instanceof Error ? err.message : String(err));
+      res.status(formatted.status).json({ error: { message: formatted.message } });
+    }
+    return;
+  }
+
+  const endpointMap: Record<'groq' | 'openrouter' | 'openai', { url: string; envKey: string; label: string }> = {
+    groq: { url: 'https://api.groq.com/openai/v1/models', envKey: 'GROQ_API_KEY', label: 'Groq' },
+    openrouter: { url: 'https://openrouter.ai/api/v1/models', envKey: 'OPENROUTER_API_KEY', label: 'OpenRouter' },
+    openai: { url: 'https://api.openai.com/v1/models', envKey: 'OPENAI_API_KEY', label: 'OpenAI' },
+  };
+  const cfg = endpointMap[provider];
+  const apiKey = env[cfg.envKey]?.trim() ?? '';
+  if (!apiKey && provider !== 'openrouter') {
+    res.status(503).json({
+      error: { message: `API key ${cfg.label} belum diisi di Pengaturan ataupun Settings > Secrets.` },
+    });
+    return;
+  }
+  try {
+    const headers: Record<string, string> = {};
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    if (provider === 'openrouter') headers['X-Title'] = 'Studio Cerita 9:16';
+
+    const upstream = await fetch(cfg.url, { method: 'GET', headers, signal: AbortSignal.timeout(20_000) });
+    if (!upstream.ok) {
+      const rawText = await upstream.text().catch(() => '');
+      let detail = rawText;
+      try {
+        const p = JSON.parse(rawText) as { error?: { message?: string } | string };
+        if (typeof p?.error === 'string') detail = p.error;
+        else if (typeof p?.error?.message === 'string') detail = p.error.message;
+      } catch {
+        // keep rawText
+      }
+      const formatted = formatUpstreamError(provider, upstream.status, detail);
+      res.status(formatted.status).json({ error: { message: formatted.message } });
+      return;
+    }
+
+    const payload = (await upstream.json()) as {
+      data?: Array<{
+        id?: string;
+        name?: string;
+        description?: string;
+        active?: boolean;
+        pricing?: { prompt?: string; completion?: string };
+        architecture?: { modality?: string };
+      }>;
+    };
+    const skipRe = /(whisper|embed|tts|transcribe|moderation|dall-e|sora|audio|guard|rerank|realtime|search|babbage|davinci)/i;
+    const seen = new Set<string>();
+    const models: Array<{ id: string; label: string; description: string; supportsVision?: boolean }> = [];
+    for (const item of payload.data ?? []) {
+      const id = (item.id ?? '').trim();
+      if (!id || seen.has(id) || item.active === false || skipRe.test(id)) continue;
+      seen.add(id);
+      const isFree = id.endsWith(':free') || (item.pricing?.prompt === '0' && item.pricing?.completion === '0');
+      const baseLabel = item.name?.trim() || id;
+      models.push({
+        id,
+        label: isFree && !baseLabel.toLowerCase().includes('free') ? `${baseLabel} (Gratis)` : baseLabel,
+        description: item.description?.trim().slice(0, 110) || (isFree ? 'Model gratis aktif.' : `Model aktif di ${cfg.label}.`),
+        supportsVision: /vision|scout|maverick|gpt-4o|gpt-4\.1|gemini|claude|llava|pixtral|qwen.*vl/i.test(id) || Boolean(item.architecture?.modality?.includes('image')),
+      });
+    }
+    models.sort((a, b) => {
+      const score = (m: { id: string; label: string; supportsVision?: boolean }) => {
+        if (provider === 'openrouter' && (m.id.endsWith(':free') || m.label.includes('(Gratis)'))) return 0;
+        if (provider === 'groq' && m.id === 'openai/gpt-oss-120b') return 0;
+        if (provider === 'groq' && m.id === 'openai/gpt-oss-20b') return 1;
+        if (provider === 'groq' && m.supportsVision) return 2;
+        if (provider === 'openai' && m.id === 'gpt-4o-mini') return 0;
+        if (provider === 'openai' && m.id === 'gpt-4o') return 1;
+        return 5;
+      };
+      return score(a) - score(b) || a.id.localeCompare(b.id);
+    });
+    res.json({ models: models.slice(0, 120) });
+  } catch (err) {
+    const formatted = formatUpstreamError(provider, 500, err instanceof Error ? err.message : String(err));
+    res.status(formatted.status).json({ error: { message: formatted.message } });
+  }
+});
+
 // Step 1: Plan scenes from script
 app.post('/api/ai/plan', async (req: Request, res: Response) => {
   const body = (req.body ?? {}) as PlanRequestBody;

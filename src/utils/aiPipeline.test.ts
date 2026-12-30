@@ -89,7 +89,8 @@ test('buildAttemptPlan adds gemini-3.5-flash-lite fallback for gemini-helium and
     { provider: 'gemini', model: 'gemini-helium' },
     { provider: 'gemini', model: 'gemini-3.5-flash-lite' },
     { provider: 'openrouter', model: 'openai/gpt-4o-mini' },
-    { provider: 'groq', model: 'llama-3.3-70b-versatile' },
+    { provider: 'groq', model: 'openai/gpt-oss-120b' },
+    { provider: 'groq', model: 'openai/gpt-oss-20b' },
     { provider: 'openai', model: 'gpt-4o-mini' },
   ]);
 });

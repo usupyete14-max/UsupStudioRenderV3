@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_AI_PROVIDERS,
-  fetchAvailableGeminiModels,
+  fetchProviderModels,
   GEMINI_MODEL_OPTIONS,
   type AiProviderId,
   type AiProviderInfo,
@@ -62,7 +62,9 @@ export function SettingsModal({
   const [addModelError, setAddModelError] = useState<string | null>(null);
 
   const [feedback, setFeedback] = useState<string | null>(null);
-  const [fetchedGeminiModels, setFetchedGeminiModels] = useState<GeminiModelOption[] | null>(null);
+  const [fetchedModelsByProvider, setFetchedModelsByProvider] = useState<
+    Partial<Record<AiProviderId, GeminiModelOption[]>>
+  >({});
   const [isLoadingModels, setIsLoadingModels] = useState(false);
   const [modelError, setModelError] = useState<string | null>(null);
   const wasOpenRef = useRef(false);
@@ -113,12 +115,13 @@ export function SettingsModal({
   );
 
   const modelOptions = useMemo<GeminiModelOption[]>(() => {
+    const fetched = fetchedModelsByProvider[providerInput];
     const base =
-      providerInput === 'gemini'
-        ? fetchedGeminiModels && fetchedGeminiModels.length > 0
-          ? fetchedGeminiModels
-          : [...GEMINI_MODEL_OPTIONS]
-        : [...activeProvider.models];
+      fetched && fetched.length > 0
+        ? fetched
+        : providerInput === 'gemini'
+          ? [...GEMINI_MODEL_OPTIONS]
+          : [...activeProvider.models];
 
     const merged: GeminiModelOption[] = [...base];
     const seen = new Set(merged.map((m) => m.id));
@@ -133,14 +136,17 @@ export function SettingsModal({
       return [
         {
           id: modelInput,
-          label: modelInput,
+          label:
+            providerInput === 'groq' && modelInput === 'llama-3.3-70b-versatile'
+              ? `${modelInput} (Sudah dihentikan — pilih GPT-OSS 120B)`
+              : modelInput,
           description: 'Model tersimpan sebelumnya.',
         },
         ...merged,
       ];
     }
     return merged;
-  }, [activeProvider.models, fetchedGeminiModels, modelInput, providerInput, userAddedForProvider]);
+  }, [activeProvider.models, fetchedModelsByProvider, modelInput, providerInput, userAddedForProvider]);
 
   if (!isOpen) return null;
 
@@ -236,13 +242,13 @@ export function SettingsModal({
     setIsLoadingModels(true);
 
     try {
-      const result = await fetchAvailableGeminiModels(fetch, undefined, keysInput);
+      const result = await fetchProviderModels(providerInput, fetch, undefined, keysInput);
       if (result.ok) {
-        setFetchedGeminiModels(result.models);
+        setFetchedModelsByProvider((prev) => ({ ...prev, [providerInput]: result.models }));
         if (!result.models.some((m) => m.id === modelInput)) {
           setModelInput(result.models[0].id);
         }
-        setFeedback(`Ditemukan ${result.models.length} model Gemini tersedia.`);
+        setFeedback(`Ditemukan ${result.models.length} model ${activeProvider.label} aktif.`);
       } else {
         setModelError(result.message);
       }
@@ -392,22 +398,20 @@ export function SettingsModal({
                 Model {activeProvider.label}
               </label>
               <div className="flex items-center gap-3">
-                {providerInput === 'gemini' && (
-                  <button
-                    type="button"
-                    data-testid="settings-load-models"
-                    onClick={() => void handleLoadModels()}
-                    disabled={isLoadingModels}
-                    className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#ffd23f] hover:text-[#ffe073] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    {isLoadingModels ? (
-                      <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
-                    ) : (
-                      <RefreshCw className="w-3 h-3" aria-hidden="true" />
-                    )}
-                    {isLoadingModels ? 'Memuat...' : 'Muat model'}
-                  </button>
-                )}
+                <button
+                  type="button"
+                  data-testid="settings-load-models"
+                  onClick={() => void handleLoadModels()}
+                  disabled={isLoadingModels}
+                  className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#ffd23f] hover:text-[#ffe073] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  {isLoadingModels ? (
+                    <Loader2 className="w-3 h-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                  )}
+                  {isLoadingModels ? 'Memuat...' : 'Muat model'}
+                </button>
                 <button
                   type="button"
                   data-testid="settings-toggle-add-model"
