@@ -347,7 +347,7 @@ app.get('/api/ai/models', async (req: Request, res: Response) => {
   try {
     const headers: Record<string, string> = {};
     if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-    if (provider === 'openrouter') headers['X-Title'] = 'Studio Cerita 9:16';
+    if (provider === 'openrouter') headers['X-Title'] = 'UsupStudioRendering';
 
     const upstream = await fetch(cfg.url, { method: 'GET', headers, signal: AbortSignal.timeout(20_000) });
     if (!upstream.ok) {

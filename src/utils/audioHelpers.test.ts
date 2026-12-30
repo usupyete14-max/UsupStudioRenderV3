@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  clampSfxStartSeconds,
+  clampVolume,
   compareAudioVideoDuration,
   copySamplesToTargetLength,
   formatDurationSeconds,
   isSupportedAudioFile,
+  mixAudioTracksToChannel,
+  resampleLinear,
 } from './audioHelpers';
 
 test('isSupportedAudioFile accepts mp3, m4a, and wav and rejects others', () => {
@@ -52,3 +56,39 @@ test('formatDurationSeconds formats seconds and minutes clearly in Indonesian', 
   assert.equal(formatDurationSeconds(13.5), '13.5 dtk');
   assert.equal(formatDurationSeconds(72.4), '1 mnt 12.4 dtk');
 });
+
+test('clampVolume and clampSfxStartSeconds bound invalid values cleanly', () => {
+  assert.equal(clampVolume(-0.2), 0);
+  assert.equal(clampVolume(1.5), 1);
+  assert.equal(clampVolume(0.65), 0.65);
+  assert.equal(clampVolume(Number.NaN), 1);
+
+  assert.equal(clampSfxStartSeconds(-2, 10), 0);
+  assert.equal(clampSfxStartSeconds(12.5, 10), 10);
+  assert.equal(clampSfxStartSeconds(3.2, 10), 3.2);
+  assert.equal(clampSfxStartSeconds(Number.NaN, 10), 0);
+});
+
+test('resampleLinear preserves length when rates match and scales accurately when different', () => {
+  const src = new Float32Array([0, 0.5, 1, 0.5]);
+  const same = resampleLinear(src, 48000, 48000);
+  assert.deepEqual(Array.from(same), Array.from(src));
+
+  const doubled = resampleLinear(new Float32Array([0, 1]), 24000, 48000);
+  assert.equal(doubled.length, 4);
+  assert.equal(doubled[0], 0);
+  assert.equal(Number(doubled[1].toFixed(2)), 0.5);
+  assert.equal(doubled[2], 1);
+});
+
+test('mixAudioTracksToChannel overlays SFX at offset with gain and clamps clipping', () => {
+  const target = new Float32Array([0.1, 0.7, -0.6, 0, 0]);
+  const sfx = new Float32Array([0.8, -0.9, 0.5]);
+
+  mixAudioTracksToChannel(target, sfx, 1, 0.5);
+  assert.deepEqual(
+    Array.from(target).map((v) => Number(v.toFixed(2))),
+    [0.1, 1.0, -1.0, 0.25, 0],
+  );
+});
+

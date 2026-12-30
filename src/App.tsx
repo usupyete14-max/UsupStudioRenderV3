@@ -32,12 +32,15 @@ import {
 } from './utils/mp4Renderer';
 import {
   buildArrangedAudioBuffer,
+  buildMixedAudioBuffer,
   decodeAudioFile,
   encodeAudioBufferToWavBlob,
   type NarratorAudioAsset,
+  type SfxAudioClip,
 } from './utils/audioProcessor';
+import { clampSfxStartSeconds, clampVolume } from './utils/audioHelpers';
 import type { StorySegmentMatch } from './utils/audioSplitter';
-import { EnginePreview } from './components/EnginePreview';
+import { EnginePreview, PreviewQualityControls } from './components/EnginePreview';
 import { StoryEditor } from './components/StoryEditor';
 import { RenderPanel, type RenderState } from './components/RenderPanel';
 import { AudioPanel } from './components/AudioPanel';
@@ -49,8 +52,29 @@ import { SkillManagerPanel } from './components/SkillManagerPanel';
 import { AutoModePanel } from './components/AutoModePanel';
 import { VoScriptPanel } from './components/VoScriptPanel';
 import { ModeSelectorScreen } from './components/ModeSelectorScreen';
+import { DevNoticeModal } from './components/DevNoticeModal';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { ProjectManagerPanel } from './components/ProjectManagerPanel';
+import { VisualCheckPanel } from './components/VisualCheckPanel';
+import {
+  computeVisualCheckTimes,
+  type EnginePackageV1,
+} from './utils/enginePackage';
+import {
+  ENGINE_PACKAGE_SANDBOX_SRCDOC,
+  EnginePackageSandboxClient,
+} from './utils/enginePackageSandbox';
+import {
+  deleteStoredEnginePackage,
+  listStoredEnginePackages,
+  saveStoredEnginePackage,
+} from './utils/enginePackageStorage';
+import {
+  checkEnginePackageExportSupport,
+  exportEnginePackageToMp4,
+  exportEnginePackageToWebm,
+  type EngineExportSupport,
+} from './utils/enginePackageExporter';
 import {
   DEFAULT_AI_PROVIDERS,
   fetchAiProviders,
@@ -143,10 +167,45 @@ export default function App() {
   const [validationError, setValidationError] = useState<StoryValidationError | null>(null);
   const [applyNotice, setApplyNotice] = useState<string | null>(null);
 
-  const timeline = useMemo(() => computeStoryTimeline(activeStory), [activeStory]);
+  // New-format v1 ES-module engine packages (manifest.json with mesin + api)
+  const [enginePackages, setEnginePackages] = useState<EnginePackageV1[]>([]);
+  const [selectedEnginePackageId, setSelectedEnginePackageId] = useState<string | null>(null);
+  const [enginePkgStatus, setEnginePkgStatus] = useState<EngineStatus>('idle');
+  const [enginePkgDuration, setEnginePkgDuration] = useState<number>(3);
+  const [enginePkgStory, setEnginePkgStory] = useState<unknown>(null);
+  const [enginePkgExportSupport, setEnginePkgExportSupport] = useState<EngineExportSupport | null>(null);
+
+  const activeEnginePkg = useMemo(() => {
+    if (!selectedEnginePackageId) return null;
+    return enginePackages.find((p) => p.id === selectedEnginePackageId) ?? null;
+  }, [enginePackages, selectedEnginePackageId]);
+
+  const baseTimeline = useMemo(() => computeStoryTimeline(activeStory), [activeStory]);
+  const enginePkgScenes = useMemo(() => {
+    if (!activeEnginePkg) return [];
+    const totalSeconds = Math.max(0.1, enginePkgDuration);
+    return computeVisualCheckTimes(enginePkgStory, totalSeconds, 3);
+  }, [activeEnginePkg, enginePkgDuration, enginePkgStory]);
+  const timeline = useMemo(() => {
+    if (!activeEnginePkg) return baseTimeline;
+    const width = activeEnginePkg.manifest.lebar;
+    const height = activeEnginePkg.manifest.tinggi;
+    const fps = activeEnginePkg.manifest.fps;
+    const totalSeconds = Math.max(0.1, enginePkgDuration);
+    const totalFrames = Math.max(1, Math.round(totalSeconds * fps));
+    return {
+      starts: enginePkgScenes.map((s) => s.startSeconds),
+      totalSeconds,
+      totalFrames,
+      width,
+      height,
+      fps,
+    };
+  }, [activeEnginePkg, baseTimeline, enginePkgDuration, enginePkgScenes]);
+
   const initialFrame = useMemo(
-    () => getSafeShotPreviewFrame(activeStory, timeline, 0),
-    [activeStory, timeline],
+    () => getSafeShotPreviewFrame(activeStory, baseTimeline, 0),
+    [activeStory, baseTimeline],
   );
 
   const [previewQuality, setPreviewQuality] = useState<PreviewQuality>('full');
@@ -163,22 +222,27 @@ export default function App() {
   const [currentFrame, setCurrentFrame] = useState<number>(initialFrame);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
 
-  // Stage 3: MP4 render state
+  // Stage 3: MP4 (and v1 WebM fallback) render state
   const [h264Supported, setH264Supported] = useState<boolean>(true);
   const [h264Reason, setH264Reason] = useState<string | null>(null);
   const [renderState, setRenderState] = useState<RenderState>('idle');
   const [renderProgress, setRenderProgress] = useState<RenderProgress | null>(null);
   const [wakeLockActive, setWakeLockActive] = useState<boolean>(false);
   const [renderError, setRenderError] = useState<string | null>(null);
-  const [renderResult, setRenderResult] = useState<RenderMp4Result | null>(null);
+  const [renderResult, setRenderResult] = useState<
+    (RenderMp4Result & { format?: 'mp4' | 'webm' }) | null
+  >(null);
 
-  // Stage 4: narrator audio state (+ arranged timeline from auto-splitter)
+  // Stage 4: narrator audio state (+ arranged timeline from auto-splitter) and separate SFX clips
   const [audioAsset, setAudioAsset] = useState<NarratorAudioAsset | null>(null);
   const [arrangedBuffer, setArrangedBuffer] = useState<AudioBuffer | null>(null);
   const [arrangedUrl, setArrangedUrl] = useState<string | null>(null);
   const [arrangeNotice, setArrangeNotice] = useState<string | null>(null);
   const [audioError, setAudioError] = useState<string | null>(null);
   const [isDecodingAudio, setIsDecodingAudio] = useState<boolean>(false);
+  const [sfxClips, setSfxClips] = useState<SfxAudioClip[]>([]);
+  const [sfxError, setSfxError] = useState<string | null>(null);
+  const [isDecodingSfx, setIsDecodingSfx] = useState<boolean>(false);
 
   // Script -> multi-AI pipeline (server-side proxy with optional BYOK) & Settings state
   const [scriptText, setScriptText] = useState<string>('');
@@ -188,6 +252,7 @@ export default function App() {
   const [userApiKeys, setUserApiKeys] = useState<UserApiKeyMap>(() => loadUserApiKeys());
   const [customModels, setCustomModels] = useState<CustomModelsMap>(() => loadCustomModels());
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
+  const [showDevNotice, setShowDevNotice] = useState<boolean>(true);
   const [isGenerating, setIsGenerating] = useState<boolean>(false);
   const [generateProgress, setGenerateProgress] = useState<GenerateStoryProgress | null>(null);
   const [generateError, setGenerateError] = useState<string | null>(null);
@@ -267,6 +332,10 @@ export default function App() {
   const skillStoryOverrideRef = useRef<string | null>(null);
   const skillRenderSeqRef = useRef<number>(0);
   const skillInFlightRef = useRef<boolean>(false);
+  const enginePkgIframeRef = useRef<HTMLIFrameElement | null>(null);
+  const enginePkgClientRef = useRef<EnginePackageSandboxClient | null>(null);
+  const enginePkgSeqRef = useRef<number>(0);
+  const enginePkgInFlightRef = useRef<boolean>(false);
   const activeStoryRef = useRef<Story>(CONTOH_CERITA);
   const previewQualityRef = useRef<PreviewQuality>('full');
   const lastInitSizeRef = useRef<[number, number]>(CONTOH_CERITA.ukuran ?? [720, 1280]);
@@ -284,6 +353,8 @@ export default function App() {
   const arrangedUrlRef = useRef<string | null>(null);
   const effectiveAudioBufferRef = useRef<AudioBuffer | null>(null);
   const effectiveAudioDurationRef = useRef<number>(0);
+  const sfxClipsRef = useRef<SfxAudioClip[]>([]);
+  const sfxAudioRefs = useRef<Record<string, HTMLAudioElement | null>>({});
 
   const isRendering = renderState === 'rendering';
   const activeProject = useMemo(
@@ -307,8 +378,13 @@ export default function App() {
     () => (activeSkill ? buildSkillSandboxSrcDoc(activeSkill.engineJs) : null),
     [activeSkill],
   );
-  const effectiveEngineStatus: EngineStatus = activeSkill ? skillStatus : engineStatus;
-  const effectiveErrorMessage = activeSkill ? skillRuntimeError : errorMessage;
+  const effectiveEngineStatus: EngineStatus = activeEnginePkg
+    ? enginePkgStatus
+    : activeSkill
+      ? skillStatus
+      : engineStatus;
+  const effectiveErrorMessage =
+    activeEnginePkg || activeSkill ? skillRuntimeError : errorMessage;
 
   const activeProviderInfo =
     providers.find((p) => p.id === selectedProvider) ?? providers[0];
@@ -335,6 +411,10 @@ export default function App() {
     effectiveAudioDurationRef.current = effectiveAudioDuration;
   }, [effectiveAudioBuffer, effectiveAudioDuration]);
 
+  useEffect(() => {
+    sfxClipsRef.current = sfxClips;
+  }, [sfxClips]);
+
   // Cleanup object URLs and active abort controllers on unmount
   useEffect(() => {
     return () => {
@@ -346,6 +426,9 @@ export default function App() {
       }
       if (arrangedUrlRef.current) {
         URL.revokeObjectURL(arrangedUrlRef.current);
+      }
+      for (const clip of sfxClipsRef.current) {
+        URL.revokeObjectURL(clip.asset.url);
       }
       if (scrubRafRef.current !== null) {
         window.cancelAnimationFrame(scrubRafRef.current);
@@ -370,7 +453,7 @@ export default function App() {
     void refreshProviders();
   }, [refreshProviders]);
 
-  // Load saved custom skills from IndexedDB on startup
+  // Load saved custom skills and v1 engine packages from IndexedDB on startup
   useEffect(() => {
     let cancelled = false;
     void listStoredSkills()
@@ -379,6 +462,13 @@ export default function App() {
       })
       .catch(() => {
         // IndexedDB unavailable in restricted contexts; built-in engine still works
+      });
+    void listStoredEnginePackages()
+      .then((items) => {
+        if (!cancelled) setEnginePackages(items);
+      })
+      .catch(() => {
+        // IndexedDB unavailable in restricted contexts
       });
     return () => {
       cancelled = true;
@@ -493,19 +583,39 @@ export default function App() {
     if (el && !el.paused) {
       el.pause();
     }
+    for (const clip of sfxClipsRef.current) {
+      const sfxEl = sfxAudioRefs.current[clip.id];
+      if (sfxEl && !sfxEl.paused) {
+        sfxEl.pause();
+      }
+    }
   }, []);
 
   const seekAudioToFrame = useCallback(
     (frameIdx: number) => {
+      const targetSec = Math.max(0, frameIdx / timeline.fps);
       const el = audioRef.current;
       const durationSec = effectiveAudioDurationRef.current;
-      if (!el || !effectiveAudioBufferRef.current) return;
-      const targetSec = Math.max(0, frameIdx / timeline.fps);
-      if (targetSec < durationSec) {
-        el.currentTime = targetSec;
-      } else {
-        el.currentTime = Math.max(0, durationSec - 0.01);
-        if (!el.paused) el.pause();
+      if (el && effectiveAudioBufferRef.current) {
+        if (targetSec < durationSec) {
+          el.currentTime = targetSec;
+        } else {
+          el.currentTime = Math.max(0, durationSec - 0.01);
+          if (!el.paused) el.pause();
+        }
+      }
+
+      for (const clip of sfxClipsRef.current) {
+        const sfxEl = sfxAudioRefs.current[clip.id];
+        if (!sfxEl) continue;
+        sfxEl.volume = clampVolume(clip.volume);
+        const relSec = targetSec - clip.startSeconds;
+        if (relSec >= 0 && relSec < clip.asset.durationSeconds) {
+          sfxEl.currentTime = relSec;
+        } else {
+          if (!sfxEl.paused) sfxEl.pause();
+          sfxEl.currentTime = 0;
+        }
       }
     },
     [timeline.fps],
@@ -541,6 +651,39 @@ export default function App() {
   const drawFrame = useCallback(
     (frameIdx: number) => {
       const clamped = Math.max(0, Math.min(frameIdx, Math.max(0, timeline.totalFrames - 1)));
+
+      if (activeEnginePkg) {
+        const client = enginePkgClientRef.current;
+        if (!client) return;
+        const seq = ++enginePkgSeqRef.current;
+        enginePkgInFlightRef.current = true;
+        const tSec = clamped / Math.max(1, timeline.fps);
+        void client
+          .renderAt(tSec)
+          .then((bitmap) => {
+            if (seq !== enginePkgSeqRef.current) {
+              bitmap.close();
+              return;
+            }
+            drawBitmapToSkillCanvas(bitmap, timeline.width, timeline.height);
+            frameRef.current = clamped;
+            setCurrentFrame(clamped);
+          })
+          .catch((err) => {
+            if (seq !== enginePkgSeqRef.current) return;
+            stopPlayback();
+            setSkillRuntimeError(
+              err instanceof Error ? err.message : 'Gagal menggambar frame pada paket mesin.',
+            );
+            setEnginePkgStatus('error');
+          })
+          .finally(() => {
+            if (seq === enginePkgSeqRef.current) {
+              enginePkgInFlightRef.current = false;
+            }
+          });
+        return;
+      }
 
       if (activeSkill) {
         const client = skillClientRef.current;
@@ -753,6 +896,97 @@ export default function App() {
     };
   }, [activeSkill, autoSkillRev, drawBitmapToSkillCanvas, stopPlayback]);
 
+  // Initialize sandboxed iframe whenever a new-format v1 engine package is selected
+  useEffect(() => {
+    if (!activeEnginePkg) {
+      enginePkgClientRef.current?.dispose();
+      enginePkgClientRef.current = null;
+      setEnginePkgStatus('idle');
+      setEnginePkgExportSupport(null);
+      return;
+    }
+
+    const iframe = enginePkgIframeRef.current;
+    if (!iframe) return;
+
+    stopPlayback();
+    setEnginePkgStatus('loading');
+    setSkillRuntimeError(null);
+
+    let parsedSample: unknown;
+    try {
+      parsedSample = JSON.parse(activeEnginePkg.sampleJson);
+    } catch (err) {
+      setSkillRuntimeError(
+        err instanceof Error
+          ? `${activeEnginePkg.manifest.contoh} tidak valid: ${err.message}`
+          : `${activeEnginePkg.manifest.contoh} tidak valid.`,
+      );
+      setEnginePkgStatus('error');
+      return;
+    }
+
+    const formatted = JSON.stringify(parsedSample, null, 2);
+    setUploadedFileName(null);
+    setEditorText(formatted);
+    setAppliedText(formatted);
+    setValidationError(null);
+    setEnginePkgStory(parsedSample);
+    frameRef.current = 0;
+    setCurrentFrame(0);
+
+    let cancelled = false;
+    const client = new EnginePackageSandboxClient(iframe, activeEnginePkg.engineJs);
+    enginePkgClientRef.current = client;
+
+    void checkEnginePackageExportSupport(
+      activeEnginePkg.manifest.lebar,
+      activeEnginePkg.manifest.tinggi,
+      activeEnginePkg.manifest.fps,
+    ).then((sup) => {
+      if (!cancelled) setEnginePkgExportSupport(sup);
+    });
+
+    void client
+      .muat(parsedSample)
+      .then(async ({ durasi }) => {
+        if (cancelled) return;
+        setEnginePkgDuration(durasi);
+        const bitmap = await client.renderAt(0);
+        if (cancelled) {
+          bitmap.close();
+          return;
+        }
+        drawBitmapToSkillCanvas(
+          bitmap,
+          activeEnginePkg.manifest.lebar,
+          activeEnginePkg.manifest.tinggi,
+        );
+        frameRef.current = 0;
+        setCurrentFrame(0);
+        setEnginePkgStatus('ready');
+        const frames = Math.max(1, Math.round(durasi * activeEnginePkg.manifest.fps));
+        setApplyNotice(
+          `Paket "${activeEnginePkg.name}" aktif (${activeEnginePkg.manifest.lebar}×${activeEnginePkg.manifest.tinggi}, ${activeEnginePkg.manifest.fps} FPS, ${durasi.toFixed(1)} dtk, ${frames} frame).`,
+        );
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setSkillRuntimeError(
+          err instanceof Error ? err.message : 'Gagal memuat paket mesin.',
+        );
+        setEnginePkgStatus('error');
+      });
+
+    return () => {
+      cancelled = true;
+      client.dispose();
+      if (enginePkgClientRef.current === client) {
+        enginePkgClientRef.current = null;
+      }
+    };
+  }, [activeEnginePkg, drawBitmapToSkillCanvas, stopPlayback]);
+
   // Real-time requestAnimationFrame playback loop synced with narrator audio
   useEffect(() => {
     if (!isPlaying || effectiveEngineStatus !== 'ready' || isRendering) return;
@@ -763,7 +997,7 @@ export default function App() {
     const minIntervalMs = computeMinPreviewIntervalMs(timeline.fps, previewFpsCap);
     let lastDrawNow = performance.now() - minIntervalMs;
 
-    // Start narrator audio (arranged when applied, otherwise original) alongside preview
+    // Start narrator audio and active SFX clips alongside preview
     const audioEl = audioRef.current;
     const hasEffectiveAudio = Boolean(effectiveAudioBufferRef.current);
     const currentAudioDuration = effectiveAudioDurationRef.current;
@@ -778,16 +1012,31 @@ export default function App() {
       }
     }
 
+    for (const clip of sfxClipsRef.current) {
+      const sfxEl = sfxAudioRefs.current[clip.id];
+      if (!sfxEl) continue;
+      sfxEl.volume = clampVolume(clip.volume);
+      const relSec = startSec - clip.startSeconds;
+      if (relSec >= 0 && relSec < clip.asset.durationSeconds) {
+        sfxEl.currentTime = relSec;
+        void sfxEl.play().catch(() => {});
+      } else {
+        sfxEl.pause();
+      }
+    }
+
     const tick = (now: number) => {
       if (cancelled) return;
       const elapsedMs = now - startWallTime;
       const prevFrame = frameRef.current;
       const targetFrame = computePlaybackFrame(elapsedMs, timeline.fps, timeline.totalFrames, true);
+      const currentSec = targetFrame / timeline.fps;
+      const prevSec = prevFrame / timeline.fps;
+      const looped = targetFrame < prevFrame;
 
-      // Restart or mute audio when preview loops around
+      // Restart or mute narrator audio when preview loops around
       if (audioEl && hasEffectiveAudio) {
-        const currentSec = targetFrame / timeline.fps;
-        if (targetFrame < prevFrame) {
+        if (looped) {
           audioEl.currentTime = currentSec;
           if (currentSec < currentAudioDuration) {
             void audioEl.play().catch(() => {});
@@ -797,8 +1046,27 @@ export default function App() {
         }
       }
 
-      const looped = targetFrame < prevFrame;
-      const skillBusy = Boolean(activeSkill && skillInFlightRef.current);
+      // Sync SFX clips cleanly on loop, cue entry, and exit
+      for (const clip of sfxClipsRef.current) {
+        const sfxEl = sfxAudioRefs.current[clip.id];
+        if (!sfxEl) continue;
+        sfxEl.volume = clampVolume(clip.volume);
+        const start = clip.startSeconds;
+        const end = start + clip.asset.durationSeconds;
+        const inWindow = currentSec >= start && currentSec < end;
+        const wasInWindow = prevSec >= start && prevSec < end;
+
+        if (inWindow && (looped || !wasInWindow)) {
+          sfxEl.currentTime = Math.max(0, currentSec - start);
+          void sfxEl.play().catch(() => {});
+        } else if (!inWindow && !sfxEl.paused) {
+          sfxEl.pause();
+        }
+      }
+      const skillBusy = Boolean(
+        (activeSkill && skillInFlightRef.current) ||
+          (activeEnginePkg && enginePkgInFlightRef.current),
+      );
       if (
         !skillBusy &&
         targetFrame !== prevFrame &&
@@ -822,6 +1090,7 @@ export default function App() {
       pauseAudio();
     };
   }, [
+    activeEnginePkg,
     activeSkill,
     drawFrame,
     effectiveEngineStatus,
@@ -836,6 +1105,60 @@ export default function App() {
   const applyStoryText = useCallback(
     (rawText: string, sourceLabel?: string) => {
       if (isRendering) return;
+
+      if (activeEnginePkg) {
+        let parsedJson: unknown;
+        try {
+          parsedJson = JSON.parse(rawText);
+        } catch (err) {
+          setValidationError({
+            message:
+              err instanceof Error
+                ? `Format JSON tidak sah: ${err.message}`
+                : 'Format JSON tidak sah.',
+            location: 'Sintaks JSON',
+          });
+          setApplyNotice(null);
+          return;
+        }
+        const client = enginePkgClientRef.current;
+        if (!client) {
+          setValidationError({
+            message: 'Sandbox paket mesin belum siap.',
+            location: activeEnginePkg.name,
+          });
+          return;
+        }
+        stopPlayback();
+        setSkillRuntimeError(null);
+        void client
+          .muat(parsedJson)
+          .then(async ({ durasi }) => {
+            setEnginePkgDuration(durasi);
+            setEnginePkgStory(parsedJson);
+            const bitmap = await client.renderAt(0);
+            drawBitmapToSkillCanvas(
+              bitmap,
+              activeEnginePkg.manifest.lebar,
+              activeEnginePkg.manifest.tinggi,
+            );
+            setValidationError(null);
+            setAppliedText(rawText);
+            frameRef.current = 0;
+            setCurrentFrame(0);
+            setEnginePkgStatus('ready');
+            const frames = Math.max(1, Math.round(durasi * activeEnginePkg.manifest.fps));
+            const prefix = sourceLabel ? `${sourceLabel} diterapkan` : 'Cerita diterapkan';
+            setApplyNotice(`${prefix} (${durasi.toFixed(1)} dtk, ${frames} frame).`);
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Error dari mesin.';
+            setSkillRuntimeError(msg);
+            setValidationError({ message: msg, location: activeEnginePkg.name });
+            setApplyNotice(null);
+          });
+        return;
+      }
 
       if (activeSkill) {
         const basic = validateBasicSkillStory(rawText);
@@ -954,11 +1277,15 @@ export default function App() {
         setApplyNotice(null);
       }
     },
-    [activeSkill, drawBitmapToSkillCanvas, engineStatus, isRendering, skillStatus, stopPlayback],
+    [activeEnginePkg, activeSkill, drawBitmapToSkillCanvas, engineStatus, isRendering, skillStatus, stopPlayback],
   );
 
   const handleSelectPreviewQuality = (nextQuality: PreviewQuality) => {
     if (effectiveEngineStatus !== 'ready' || isRendering || nextQuality === previewQuality) return;
+    if (activeEnginePkg) {
+      setPreviewQuality(nextQuality);
+      return;
+    }
     stopPlayback();
     const nextSize = computePreviewDimensions(timeline.width, timeline.height, nextQuality);
 
@@ -1045,6 +1372,90 @@ export default function App() {
     setAudioError(null);
   };
 
+  const registerSfxAudioRef = useCallback((id: string, el: HTMLAudioElement | null) => {
+    if (el) {
+      sfxAudioRefs.current[id] = el;
+    } else {
+      delete sfxAudioRefs.current[id];
+    }
+  }, []);
+
+  const handleUploadSfx = async (file: File) => {
+    if (isRendering) return;
+    stopPlayback();
+    setSfxError(null);
+    setIsDecodingSfx(true);
+
+    try {
+      const asset = await decodeAudioFile(file);
+      const currentPlayhead = frameRef.current / timeline.fps;
+      const defaultStart =
+        frameRef.current > 0
+          ? Number(clampSfxStartSeconds(currentPlayhead, timeline.totalSeconds).toFixed(1))
+          : 0;
+      const clipId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `sfx-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+      setSfxClips((prev) => [
+        ...prev,
+        {
+          id: clipId,
+          asset,
+          startSeconds: defaultStart,
+          volume: 0.8,
+        },
+      ]);
+    } catch (err) {
+      setSfxError(
+        err instanceof Error ? err.message : 'Gagal memuat file efek suara (SFX).',
+      );
+    } finally {
+      setIsDecodingSfx(false);
+    }
+  };
+
+  const handleUpdateSfxClip = (
+    id: string,
+    patch: Partial<Pick<SfxAudioClip, 'startSeconds' | 'volume'>>,
+  ) => {
+    setSfxClips((prev) =>
+      prev.map((clip) => {
+        if (clip.id !== id) return clip;
+        const nextStart =
+          patch.startSeconds !== undefined
+            ? Number(clampSfxStartSeconds(patch.startSeconds, timeline.totalSeconds).toFixed(2))
+            : clip.startSeconds;
+        const nextVolume =
+          patch.volume !== undefined ? clampVolume(patch.volume) : clip.volume;
+        const sfxEl = sfxAudioRefs.current[id];
+        if (sfxEl) {
+          sfxEl.volume = nextVolume;
+        }
+        return { ...clip, startSeconds: nextStart, volume: nextVolume };
+      }),
+    );
+  };
+
+  const handleRemoveSfxClip = (id: string) => {
+    if (isRendering) return;
+    stopPlayback();
+    const sfxEl = sfxAudioRefs.current[id];
+    if (sfxEl && !sfxEl.paused) {
+      sfxEl.pause();
+    }
+    delete sfxAudioRefs.current[id];
+    setSfxClips((prev) => {
+      const target = prev.find((c) => c.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.asset.url);
+      }
+      return prev.filter((c) => c.id !== id);
+    });
+    setSfxError(null);
+  };
+
   const handleApplyAudioArrangement = (match: StorySegmentMatch) => {
     if (!audioAsset || isRendering || !match.isMatched) return;
     stopPlayback();
@@ -1091,8 +1502,124 @@ export default function App() {
     clearArrangedAudio();
   };
 
+  const handleStartWebmRender = async () => {
+    if (!activeEnginePkg || effectiveEngineStatus !== 'ready' || isRendering) return;
+    const client = enginePkgClientRef.current;
+    if (!client) return;
+
+    stopPlayback();
+    const abortController = new AbortController();
+    renderAbortRef.current = abortController;
+    setRenderState('rendering');
+    setRenderError(null);
+    setRenderProgress({
+      frame: 0,
+      totalFrames: timeline.totalFrames,
+      percent: 0,
+      elapsedMs: 0,
+      etaSeconds: null,
+    });
+
+    try {
+      const output = await exportEnginePackageToWebm({
+        client,
+        title: activeEnginePkg.name,
+        width: activeEnginePkg.manifest.lebar,
+        height: activeEnginePkg.manifest.tinggi,
+        fps: activeEnginePkg.manifest.fps,
+        durationSeconds: enginePkgDuration,
+        signal: abortController.signal,
+        onFrameBitmap: (bitmap) =>
+          drawBitmapToSkillCanvas(
+            bitmap,
+            activeEnginePkg.manifest.lebar,
+            activeEnginePkg.manifest.tinggi,
+          ),
+        onProgress: (p) => setRenderProgress(p),
+      });
+      if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+      resultUrlRef.current = output.url;
+      setRenderResult({
+        ...output,
+        usedAacFallback: false,
+      });
+      setRenderState('done');
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        setRenderState('cancelled');
+      } else {
+        setRenderError(err instanceof Error ? err.message : 'Gagal mengekspor WebM.');
+        setRenderState('error');
+      }
+    } finally {
+      renderAbortRef.current = null;
+    }
+  };
+
   const handleStartRender = async () => {
     if (effectiveEngineStatus !== 'ready' || isRendering) return;
+
+    // Dedicated path for v1 ES-module engine packages (WebCodecs H.264 + AAC + mp4-muxer)
+    if (activeEnginePkg) {
+      const client = enginePkgClientRef.current;
+      if (!client) return;
+
+      stopPlayback();
+      const abortController = new AbortController();
+      renderAbortRef.current = abortController;
+      setRenderState('rendering');
+      setRenderError(null);
+      setRenderProgress({
+        frame: 0,
+        totalFrames: timeline.totalFrames,
+        percent: 0,
+        elapsedMs: 0,
+        etaSeconds: null,
+      });
+
+      try {
+        const mixedAudioBuffer = buildMixedAudioBuffer(
+          effectiveAudioBufferRef.current,
+          sfxClipsRef.current,
+          enginePkgDuration,
+        );
+        const output = await exportEnginePackageToMp4({
+          client,
+          title: activeEnginePkg.name,
+          width: activeEnginePkg.manifest.lebar,
+          height: activeEnginePkg.manifest.tinggi,
+          fps: activeEnginePkg.manifest.fps,
+          durationSeconds: enginePkgDuration,
+          audioBuffer: mixedAudioBuffer,
+          signal: abortController.signal,
+          onFrameBitmap: (bitmap) =>
+            drawBitmapToSkillCanvas(
+              bitmap,
+              activeEnginePkg.manifest.lebar,
+              activeEnginePkg.manifest.tinggi,
+            ),
+          onProgress: (p) => setRenderProgress(p),
+        });
+        if (resultUrlRef.current) URL.revokeObjectURL(resultUrlRef.current);
+        resultUrlRef.current = output.url;
+        setRenderResult({
+          ...output,
+          usedAacFallback: false,
+        });
+        setRenderState('done');
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          setRenderState('cancelled');
+        } else {
+          setRenderError(err instanceof Error ? err.message : 'Gagal mengekspor MP4.');
+          setRenderState('error');
+        }
+      } finally {
+        renderAbortRef.current = null;
+      }
+      return;
+    }
+
     const isSkill = Boolean(activeSkill);
     const engine = engineRef.current;
     const skillClient = skillClientRef.current;
@@ -1132,11 +1659,17 @@ export default function App() {
         lastInitSizeRef.current = [snapshotTimeline.width, snapshotTimeline.height];
       }
 
+      const mixedAudioBuffer = buildMixedAudioBuffer(
+        narratorBuffer,
+        sfxClipsRef.current,
+        snapshotTimeline.totalSeconds,
+      );
+
       const output = await renderStoryToMp4({
         canvas,
         engine: isSkill ? undefined : engine ?? undefined,
         story: storySnapshot,
-        audioBuffer: narratorBuffer,
+        audioBuffer: mixedAudioBuffer,
         signal: abortController.signal,
         renderFrameAsync:
           isSkill && skillClient
@@ -1238,7 +1771,8 @@ export default function App() {
 
   const handleSelectSkill = useCallback(
     (nextSkillId: string | null) => {
-      if (isRendering || nextSkillId === selectedSkillId) return;
+      if (isRendering) return;
+      if (nextSkillId === selectedSkillId && selectedEnginePackageId === null) return;
       stopPlayback();
       setSkillRuntimeError(null);
       setGenerateSuccess(null);
@@ -1248,6 +1782,7 @@ export default function App() {
       setVisualReviewChanges([]);
       setVisualReviewSummary(null);
       setVisualReviewSkippedReason(null);
+      setSelectedEnginePackageId(null);
       setSelectedSkillId(nextSkillId);
 
       if (nextSkillId === null) {
@@ -1280,7 +1815,7 @@ export default function App() {
         setApplyNotice('Kembali ke Mesin Bawaan (WebGL2).');
       }
     },
-    [engineStatus, isRendering, selectedSkillId, stopPlayback],
+    [engineStatus, isRendering, selectedEnginePackageId, selectedSkillId, stopPlayback],
   );
 
   const handleSaveSkill = async (skill: SkillPackage) => {
@@ -1295,6 +1830,41 @@ export default function App() {
     const updated = await listStoredSkills();
     setSkills(updated);
     if (selectedSkillId === skillId) {
+      handleSelectSkill(null);
+    }
+  };
+
+  const handleSelectEnginePackage = useCallback(
+    (packageId: string | null) => {
+      if (isRendering) return;
+      if (packageId === null) {
+        handleSelectSkill(null);
+        return;
+      }
+      if (packageId === selectedEnginePackageId && selectedSkillId === null) return;
+      stopPlayback();
+      setSkillRuntimeError(null);
+      setRenderResult(null);
+      setRenderState('idle');
+      setRenderError(null);
+      setSelectedSkillId(null);
+      setSelectedEnginePackageId(packageId);
+    },
+    [handleSelectSkill, isRendering, selectedEnginePackageId, selectedSkillId, stopPlayback],
+  );
+
+  const handleSaveEnginePackage = async (pkg: EnginePackageV1) => {
+    await saveStoredEnginePackage(pkg);
+    const updated = await listStoredEnginePackages();
+    setEnginePackages(updated);
+    handleSelectEnginePackage(pkg.id);
+  };
+
+  const handleDeleteEnginePackage = async (packageId: string) => {
+    await deleteStoredEnginePackage(packageId);
+    const updated = await listStoredEnginePackages();
+    setEnginePackages(updated);
+    if (selectedEnginePackageId === packageId) {
       handleSelectSkill(null);
     }
   };
@@ -1330,9 +1900,10 @@ export default function App() {
   const handleSelectShot = (shotIndex: number) => {
     if (effectiveEngineStatus !== 'ready' || isRendering) return;
     stopPlayback();
-    const targetFrame = activeSkill
-      ? Math.round((timeline.starts[shotIndex] ?? 0) * timeline.fps)
-      : getSafeShotPreviewFrame(activeStory, timeline, shotIndex);
+    const targetFrame =
+      activeEnginePkg || activeSkill
+        ? Math.round((timeline.starts[shotIndex] ?? 0) * timeline.fps)
+        : getSafeShotPreviewFrame(activeStory, timeline, shotIndex);
     drawFrame(targetFrame);
     seekAudioToFrame(targetFrame);
   };
@@ -2147,7 +2718,12 @@ export default function App() {
 
   // First-run full-screen Mode Selector
   if (uiMode === null) {
-    return <ModeSelectorScreen onSelectMode={handleSelectUiMode} />;
+    return (
+      <>
+        <ModeSelectorScreen onSelectMode={handleSelectUiMode} />
+        <DevNoticeModal isOpen={showDevNotice} onClose={() => setShowDevNotice(false)} />
+      </>
+    );
   }
 
   const isMobileMode = uiMode === 'mobile';
@@ -2193,17 +2769,28 @@ export default function App() {
       activeShot={activeShot}
       activeShotIndex={activeShotIndex}
       isPlaying={isPlaying}
-      isSkillActive={Boolean(activeSkill)}
-      skillName={activeSkill?.name ?? null}
+      isSkillActive={Boolean(activeSkill || activeEnginePkg)}
+      skillName={activeEnginePkg?.name ?? activeSkill?.name ?? null}
       skillCanvasRef={skillCanvasRef}
+      sceneJumpItems={
+        activeEnginePkg
+          ? enginePkgScenes.map((s) => ({
+              label: s.label,
+              durationSeconds: s.durationSeconds,
+            }))
+          : undefined
+      }
       mobileFit={isMobileMode}
+      hideQualityControls={!isMobileMode}
       onTogglePlay={handleTogglePlay}
       onStepFrame={handleStepFrame}
       onScrubFrame={handleScrubFrame}
       onSelectShot={handleSelectShot}
       onSelectPreviewQuality={handleSelectPreviewQuality}
       onSelectPreviewFpsCap={setPreviewFpsCap}
-      onRetry={() => (activeSkill ? handleSelectSkill(null) : void bootstrapEngine())}
+      onRetry={() =>
+        activeEnginePkg || activeSkill ? handleSelectSkill(null) : void bootstrapEngine()
+      }
     />
   );
 
@@ -2342,14 +2929,37 @@ export default function App() {
         <SkillManagerPanel
           skills={skills}
           selectedSkillId={selectedSkillId}
+          enginePackages={enginePackages}
+          selectedEnginePackageId={selectedEnginePackageId}
           skillRuntimeError={skillRuntimeError}
           disabled={isRendering || isGenerating}
           onSaveSkill={handleSaveSkill}
           onSelectSkill={handleSelectSkill}
           onDeleteSkill={handleDeleteSkill}
+          onSaveEnginePackage={handleSaveEnginePackage}
+          onSelectEnginePackage={handleSelectEnginePackage}
+          onDeleteEnginePackage={handleDeleteEnginePackage}
         />
       </>
     );
+
+  const skillManagerStandaloneElement =
+    workspaceMode === 'auto' ? (
+      <SkillManagerPanel
+        skills={skills}
+        selectedSkillId={selectedSkillId}
+        enginePackages={enginePackages}
+        selectedEnginePackageId={selectedEnginePackageId}
+        skillRuntimeError={skillRuntimeError}
+        disabled={isRendering || autoRunning}
+        onSaveSkill={handleSaveSkill}
+        onSelectSkill={handleSelectSkill}
+        onDeleteSkill={handleDeleteSkill}
+        onSaveEnginePackage={handleSaveEnginePackage}
+        onSelectEnginePackage={handleSelectEnginePackage}
+        onDeleteEnginePackage={handleDeleteEnginePackage}
+      />
+    ) : null;
 
   const voSectionElement = (
     <VoScriptPanel
@@ -2415,10 +3025,17 @@ export default function App() {
       videoDurationSeconds={timeline.totalSeconds}
       audioError={audioError}
       isDecoding={isDecodingAudio}
+      sfxClips={sfxClips}
+      sfxError={sfxError}
+      isDecodingSfx={isDecodingSfx}
       disabled={isRendering}
       audioRef={audioRef}
+      registerSfxAudioRef={registerSfxAudioRef}
       onUploadFile={(file) => void handleUploadAudio(file)}
       onRemoveAudio={handleRemoveAudio}
+      onUploadSfxFile={(file) => void handleUploadSfx(file)}
+      onUpdateSfxClip={handleUpdateSfxClip}
+      onRemoveSfxClip={handleRemoveSfxClip}
       onApplyArrangement={handleApplyAudioArrangement}
       onResetArrangement={handleResetAudioArrangement}
     />
@@ -2432,18 +3049,58 @@ export default function App() {
       isReducedPreview={
         previewSize[0] !== timeline.width || previewSize[1] !== timeline.height
       }
-      hasAudio={Boolean(audioAsset)}
-      h264Supported={h264Supported}
-      h264Reason={h264Reason}
+      hasAudio={Boolean(audioAsset || sfxClips.length > 0)}
+      h264Supported={
+        activeEnginePkg && enginePkgExportSupport
+          ? enginePkgExportSupport.mp4VideoSupported
+          : h264Supported
+      }
+      h264Reason={
+        activeEnginePkg && enginePkgExportSupport
+          ? enginePkgExportSupport.reason
+          : h264Reason
+      }
+      audioEncoderSupported={
+        activeEnginePkg && enginePkgExportSupport
+          ? enginePkgExportSupport.mp4AudioSupported
+          : true
+      }
+      audioEncoderReason={
+        activeEnginePkg && enginePkgExportSupport
+          ? enginePkgExportSupport.audioReason
+          : null
+      }
+      webmSupported={Boolean(activeEnginePkg && enginePkgExportSupport?.webmSupported)}
       renderState={renderState}
       progress={renderProgress}
       wakeLockActive={wakeLockActive}
       errorMessage={renderError}
       result={renderResult}
       onStartRender={() => void handleStartRender()}
+      onStartWebmRender={activeEnginePkg ? () => void handleStartWebmRender() : undefined}
       onCancelRender={handleCancelRender}
     />
   );
+
+  const visualCheckElement = activeEnginePkg ? (
+    <VisualCheckPanel
+      packageName={activeEnginePkg.name}
+      storyData={enginePkgStory}
+      durationSeconds={enginePkgDuration}
+      engineReady={effectiveEngineStatus === 'ready'}
+      disabled={isRendering}
+      getClient={() => enginePkgClientRef.current}
+      onJumpToTime={(tSec) => {
+        stopPlayback();
+        const target = Math.max(
+          0,
+          Math.min(Math.round(tSec * timeline.fps), Math.max(0, timeline.totalFrames - 1)),
+        );
+        drawFrame(target);
+        seekAudioToFrame(target);
+      }}
+    />
+  ) : null;
 
   const stageControlsElement = (
     <StageControls
@@ -2485,10 +3142,12 @@ export default function App() {
                   }
                 : undefined
             }
-            className="text-base sm:text-lg font-extrabold tracking-tight text-[#f3f4f6] whitespace-nowrap shrink-0"
+            className={`${
+              isMobileMode ? 'text-[13px] max-w-[168px] truncate' : 'text-base sm:text-lg'
+            } font-extrabold tracking-tight text-[#f3f4f6] whitespace-nowrap shrink-0`}
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            Studio Cerita
+            UsupStudioRendering
           </a>
 
           {!isMobileMode && (
@@ -2587,19 +3246,31 @@ export default function App() {
           className={
             isMobileMode
               ? 'flex flex-col gap-3'
-              : 'grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)_320px] xl:grid-cols-[280px_minmax(0,1fr)_336px] gap-6 items-start'
+              : 'grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)_328px] xl:grid-cols-[280px_minmax(0,1fr)_372px] gap-6 items-start'
           }
         >
-          {/* Left sidebar (Desktop) / Proyek tab (HP) */}
+          {/* Left sidebar (Desktop): Kualitas Pratinjau + Proyek / Proyek tab (HP) */}
           <aside
             className={
               isMobileMode
                 ? mobileTab === 'proyek'
                   ? 'min-w-0'
                   : 'hidden'
-                : 'order-1 lg:col-start-1 lg:row-start-1 lg:sticky lg:top-[68px] lg:max-h-[calc(100dvh-84px)] lg:overflow-y-auto min-w-0'
+                : 'order-1 lg:col-start-1 lg:row-start-1 lg:sticky lg:top-[68px] lg:max-h-[calc(100dvh-84px)] lg:overflow-y-auto min-w-0 flex flex-col gap-4'
             }
           >
+            {!isMobileMode && (
+              <PreviewQualityControls
+                previewSize={previewSize}
+                previewQuality={previewQuality}
+                previewFpsCap={previewFpsCap}
+                nativeFps={timeline.fps}
+                disabled={effectiveEngineStatus !== 'ready' || isRendering}
+                surface
+                onSelectPreviewQuality={handleSelectPreviewQuality}
+                onSelectPreviewFpsCap={setPreviewFpsCap}
+              />
+            )}
             {projectPanelElement}
           </aside>
 
@@ -2637,6 +3308,7 @@ export default function App() {
               }
             >
               {modeToggleHeadingElement}
+              {skillManagerStandaloneElement}
               {generatorSectionElement}
               {voSectionElement}
             </div>
@@ -2678,6 +3350,7 @@ export default function App() {
                 </section>
               )}
               {storyEditorElement}
+              {visualCheckElement}
               {audioPanelElement}
             </div>
 
@@ -2702,7 +3375,7 @@ export default function App() {
         <MobileBottomNav activeTab={mobileTab} onSelectTab={setMobileTab} />
       )}
 
-      {/* Isolated sandbox iframe for uploaded/generated skill engines (NO allow-same-origin, NO network via CSP) */}
+      {/* Isolated sandbox iframe for uploaded/generated legacy skill engines (NO allow-same-origin, NO network via CSP) */}
       {activeSkill && skillSrcDoc && (
         <iframe
           key={`${activeSkill.id}:${autoSkillRev}`}
@@ -2715,6 +3388,34 @@ export default function App() {
           aria-hidden="true"
         />
       )}
+
+      {/* Isolated sandbox iframe for new-format v1 ES-module engine packages (changing package = fresh iframe) */}
+      {activeEnginePkg && (
+        <iframe
+          key={`engine-v1:${activeEnginePkg.id}`}
+          ref={enginePkgIframeRef}
+          title={`Sandbox Mesin ${activeEnginePkg.name}`}
+          data-testid="engine-v1-sandbox-iframe"
+          sandbox="allow-scripts"
+          srcDoc={ENGINE_PACKAGE_SANDBOX_SRCDOC}
+          onLoad={(e) => {
+            e.currentTarget.dataset.loaded = 'true';
+          }}
+          className="fixed -left-[9999px] -top-[9999px] w-px h-px opacity-0 pointer-events-none"
+          aria-hidden="true"
+        />
+      )}
+
+      <footer
+        className={`w-full border-t border-[#23272e] text-center text-xs text-[#6f7885] ${
+          isMobileMode ? 'px-3 pt-3 pb-24' : 'px-4 py-4'
+        }`}
+      >
+        <span className="font-semibold text-[#9aa3ad]">UsupStudioRendering</span> · Dikembangkan oleh{' '}
+        <span className="font-semibold text-[#e5e7eb]">Usupdev</span>
+      </footer>
+
+      <DevNoticeModal isOpen={showDevNotice} onClose={() => setShowDevNotice(false)} />
 
       <SettingsModal
         isOpen={isSettingsOpen}

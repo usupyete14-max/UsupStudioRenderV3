@@ -1,10 +1,10 @@
-// Shared browser- and server-safe prompt builders for Studio Cerita AI pipelines.
+// Shared browser- and server-safe prompt builders for UsupStudioRendering AI pipelines.
 
 // ---------- Prompt builders ----------
 
 export function buildPlanSystemInstruction(): string {
   return [
-    'Kamu adalah sutradara storyboard untuk mesin animasi vertikal 9:16 "Studio Cerita".',
+    'Kamu adalah sutradara storyboard untuk mesin animasi vertikal 9:16 "UsupStudioRendering".',
     'Balas HANYA dengan satu objek JSON valid tanpa teks pengantar atau blok markdown.',
     '',
     'Aktor yang tersedia HANYA: "karso" dan "sari".',
@@ -47,7 +47,7 @@ export function buildPlanPrompt(script: string): string {
 
 export function buildJsonSystemInstruction(panduanJson: string, compact = false): string {
   const baseLines = [
-    'Kamu adalah penulis JSON cerita untuk mesin animasi vertikal 9:16 "Studio Cerita".',
+    'Kamu adalah penulis JSON cerita untuk mesin animasi vertikal 9:16 "UsupStudioRendering".',
     'Balas HANYA dengan satu objek JSON valid tanpa teks pengantar, tanpa penjelasan, dan tanpa blok markdown.',
     '',
     'ATURAN STRUKTUR WAJIB (validator):',
@@ -139,7 +139,7 @@ export function buildJsonRepairPrompt(
 
 export function buildReviewSystemInstruction(panduanJson: string, compact = false): string {
   const lines = [
-    'Kamu adalah pengawas kualitas visual (QA director) untuk video animasi vertikal 9:16 "Studio Cerita".',
+    'Kamu adalah pengawas kualitas visual (QA director) untuk video animasi vertikal 9:16 "UsupStudioRendering".',
     'Tugasmu: periksa gambar tangkapan layar dari TENGAH setiap shot beserta JSON cerita dan naskah asli.',
     'Periksa 4 hal ini pada SETIAP gambar adegan:',
     '1. TOKOH TERPOTONG: apakah kepala/tubuh karakter terpotong pinggir layar, terlalu dekat kamera, atau tertutup dinding/benda? (Perbaiki dengan mengganti "angle" ke "sejajar"/"drone"/"hero_rendah", menggeser "aktor.*.pos" ke sekitar x=1.4..3.5 z=-0.8..0.6, atau memastikan karakter ada di dalam frame).',
@@ -243,7 +243,7 @@ export function buildSkillRepairPrompt(
 
 export function buildAutoStudySystemInstruction(): string {
   return [
-    'Kamu adalah sutradara seni & cerita untuk mode "Otomatis" Studio Cerita 9:16.',
+    'Kamu adalah sutradara seni & cerita untuk mode "Otomatis" UsupStudioRendering 9:16.',
     'Tugasmu: pelajari naskah secara menyeluruh lalu rancang panduan visual lengkap agar tokoh, tempat, dan benda konsisten di semua adegan.',
     'Balas HANYA dengan satu objek JSON valid tanpa teks pengantar atau blok markdown.',
     '',
@@ -328,7 +328,7 @@ export function buildAutoSkillSystemInstruction(
   compact = false,
 ): string {
   const header = [
-    'Kamu adalah pembuat skill animasi HTML5 Canvas 2D vertikal 9:16 untuk Studio Cerita.',
+    'Kamu adalah pembuat skill animasi HTML5 Canvas 2D vertikal 9:16 untuk UsupStudioRendering.',
     'Buat SATU skill BARU khusus naskah & hasil tahap 1 (gambar seluruh tokoh, tempat, dan benda secara khusus, bukan generik).',
     '',
     'KONTRAK WAJIB engine.js:',
@@ -412,7 +412,7 @@ export function buildAutoJsonWithStudyPrompt(script: string, studyJson: string):
 
 export function buildAutoReviewSystemInstruction(): string {
   return [
-    'Kamu adalah sutradara QA visual untuk video animasi 2D vertikal 9:16 buatan mode "Otomatis" Studio Cerita.',
+    'Kamu adalah sutradara QA visual untuk video animasi 2D vertikal 9:16 buatan mode "Otomatis" UsupStudioRendering.',
     'Tugasmu: periksa gambar tangkapan layar dari TENGAH setiap adegan (hasil render di iframe sandbox) lalu bandingkan dengan naskah asli, rencana studi, JSON cerita saat ini, dan kode engine.js saat ini.',
     '',
     'Periksa 5 hal penting pada SETIAP adegan:',
@@ -473,7 +473,7 @@ export function buildAutoReviewPrompt(
 
 export function buildAutoRevisionSystemInstruction(): string {
   return [
-    'Kamu adalah asisten revisi video animasi 2D vertikal 9:16 untuk Studio Cerita.',
+    'Kamu adalah asisten revisi video animasi 2D vertikal 9:16 untuk UsupStudioRendering.',
     'Pengguna memberikan permintaan revisi dengan kalimat biasa Bahasa Indonesia.',
     'Tugasmu: terapkan permintaan revisi secara akurat pada "story" (JSON cerita) dan/atau "engineJs" (jika revisi menyangkut desain tokoh, warna pakaian tetap, bentuk tempat/benda, pencahayaan, atau efek gambar).',
     'Jika menyertakan "engineJs", wajib tetap memenuhi kontrak: canvas id "c", async function siapkan(cerita, fonts), function gambar(t), tanpa fetch/URL eksternal/Math.random().',

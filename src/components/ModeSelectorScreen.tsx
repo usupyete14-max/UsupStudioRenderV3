@@ -9,16 +9,16 @@ export function ModeSelectorScreen({ onSelectMode }: ModeSelectorScreenProps) {
   return (
     <main
       data-testid="mode-selector-screen"
-      aria-label="Pilih mode tampilan Studio Cerita"
+      aria-label="Pilih mode tampilan UsupStudioRendering"
       className="min-h-dvh w-full bg-[#111315] text-[#f3f4f6] flex flex-col items-center justify-center px-5 py-10"
     >
       <div className="w-full max-w-xl space-y-8 text-center">
         <div className="space-y-2.5">
           <p
-            className="text-sm font-extrabold tracking-wide uppercase text-[#ffd23f]"
+            className="text-sm font-extrabold tracking-wide text-[#ffd23f]"
             style={{ fontFamily: 'var(--font-display)' }}
           >
-            Studio Cerita 9:16
+            UsupStudioRendering
           </p>
           <h1
             className="text-2xl sm:text-3xl font-extrabold tracking-tight text-[#f3f4f6]"
@@ -66,6 +66,10 @@ export function ModeSelectorScreen({ onSelectMode }: ModeSelectorScreenProps) {
             </span>
           </button>
         </div>
+
+        <p className="text-xs text-[#6f7885]">
+          Dikembangkan oleh <span className="font-semibold text-[#cbd5e1]">Usupdev</span>
+        </p>
       </div>
     </main>
   );

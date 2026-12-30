@@ -17,6 +17,138 @@ import {
 } from '../utils/renderMath';
 import type { Shot, StoryTimeline } from '../types/story';
 
+export interface PreviewQualityControlsProps {
+  previewSize: [number, number];
+  previewQuality: PreviewQuality;
+  previewFpsCap: PreviewFpsCap;
+  nativeFps: number;
+  disabled: boolean;
+  mobileFit?: boolean;
+  surface?: boolean;
+  onSelectPreviewQuality: (quality: PreviewQuality) => void;
+  onSelectPreviewFpsCap: (cap: PreviewFpsCap) => void;
+}
+
+export function PreviewQualityControls({
+  previewSize,
+  previewQuality,
+  previewFpsCap,
+  nativeFps,
+  disabled,
+  mobileFit = false,
+  surface = false,
+  onSelectPreviewQuality,
+  onSelectPreviewFpsCap,
+}: PreviewQualityControlsProps) {
+  const effectiveFps = computeEffectivePreviewFps(nativeFps, previewFpsCap);
+  const smallBtnMinH = mobileFit ? 'min-h-[44px]' : 'min-h-[36px]';
+
+  return (
+    <div
+      data-testid="preview-quality-controls"
+      className={
+        surface
+          ? 'rounded-xl bg-[#181b20] border border-[#262b31] p-4 space-y-3'
+          : 'space-y-2 pt-0.5'
+      }
+    >
+      {surface && (
+        <div className="flex items-center justify-between gap-2 pb-2 border-b border-[#262b31]">
+          <h2 className="text-xs font-semibold uppercase tracking-wide text-[#d1d5db]">
+            Kualitas Pratinjau
+          </h2>
+          <span
+            data-testid="preview-resolution-label"
+            className="font-mono tabular-nums text-[11px] text-[#ffd23f]"
+          >
+            {previewSize[0]}×{previewSize[1]}
+          </span>
+        </div>
+      )}
+
+      <div className="space-y-1.5">
+        {!surface && (
+          <div className="flex items-center justify-between gap-2 text-[11px] text-[#9aa3ad]">
+            <span>Kualitas pratinjau</span>
+            <span
+              data-testid="preview-resolution-label"
+              className="font-mono tabular-nums text-[#d1d5db]"
+            >
+              {previewSize[0]}×{previewSize[1]}
+            </span>
+          </div>
+        )}
+        <div
+          role="group"
+          aria-label="Pilih kualitas pratinjau"
+          className="grid grid-cols-5 gap-1"
+        >
+          {PREVIEW_QUALITY_OPTIONS.map((opt) => {
+            const isSelected = previewQuality === opt.id;
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                data-testid={`quality-${opt.id}`}
+                onClick={() => onSelectPreviewQuality(opt.id)}
+                disabled={disabled}
+                aria-pressed={isSelected}
+                title={opt.label}
+                className={`${smallBtnMinH} px-1 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                  isSelected
+                    ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                    : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
+                }`}
+              >
+                {opt.shortLabel}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2 text-[11px] text-[#9aa3ad]">
+          <span>FPS pratinjau (hemat CPU)</span>
+          <span
+            data-testid="preview-fps-label"
+            className="font-mono tabular-nums text-[#d1d5db]"
+          >
+            {effectiveFps} FPS
+          </span>
+        </div>
+        <div
+          role="group"
+          aria-label="Pilih FPS pratinjau"
+          className="grid grid-cols-3 gap-1.5"
+        >
+          {PREVIEW_FPS_OPTIONS.map((opt) => {
+            const isSelected = previewFpsCap === opt.id;
+            return (
+              <button
+                key={String(opt.id)}
+                type="button"
+                data-testid={`fps-cap-${String(opt.id)}`}
+                onClick={() => onSelectPreviewFpsCap(opt.id)}
+                disabled={disabled}
+                aria-pressed={isSelected}
+                title={opt.label}
+                className={`${mobileFit ? 'min-h-[44px]' : 'min-h-[34px]'} px-2 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
+                  isSelected
+                    ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                    : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
+                }`}
+              >
+                {opt.shortLabel}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface EnginePreviewProps {
   status: 'idle' | 'loading' | 'ready' | 'error';
   errorMessage: string | null;
@@ -33,7 +165,9 @@ interface EnginePreviewProps {
   isSkillActive?: boolean;
   skillName?: string | null;
   skillCanvasRef?: React.RefObject<HTMLCanvasElement | null>;
+  sceneJumpItems?: Array<{ label: string; durationSeconds?: number }>;
   mobileFit?: boolean;
+  hideQualityControls?: boolean;
   onTogglePlay: () => void;
   onStepFrame: (delta: number) => void;
   onScrubFrame: (frame: number) => void;
@@ -59,7 +193,9 @@ export function EnginePreview({
   isSkillActive = false,
   skillName = null,
   skillCanvasRef,
+  sceneJumpItems,
   mobileFit = false,
+  hideQualityControls = false,
   onTogglePlay,
   onStepFrame,
   onScrubFrame,
@@ -68,28 +204,28 @@ export function EnginePreview({
   onSelectPreviewFpsCap,
   onRetry,
 }: EnginePreviewProps) {
-  const effectiveFps = computeEffectivePreviewFps(timeline.fps, previewFpsCap);
   const isReady = status === 'ready';
   const controlsDisabled = !isReady || isRendering;
   const maxFrame = Math.max(0, timeline.totalFrames - 1);
-  const stageWidthCls = mobileFit
-    ? 'w-[min(200px,54vw)]'
-    : 'w-full max-w-[300px] sm:max-w-[330px] lg:max-w-[310px] xl:max-w-[330px]';
-  const ctrlWidthCls = mobileFit
-    ? 'w-full max-w-[340px]'
-    : 'w-full max-w-[300px] sm:max-w-[330px] lg:max-w-[310px] xl:max-w-[330px]';
-  const smallBtnMinH = mobileFit ? 'min-h-[44px]' : 'min-h-[38px]';
+  // Desktop stage scales by viewport height so the full 9:16 frame + controls fit cleanly without clipping.
+  const stageSizeCls = mobileFit
+    ? 'w-[min(210px,56vw)] aspect-[9/16]'
+    : 'h-[clamp(260px,calc(100dvh-250px),610px)] w-auto max-w-full aspect-[9/16]';
+  const ctrlWidthCls = mobileFit ? 'w-full max-w-[340px]' : 'w-full max-w-[360px]';
 
   return (
     <section
       id="pratinjau"
       aria-label="Pratinjau animasi 9:16"
       className={`scroll-mt-20 flex flex-col items-center ${
-        mobileFit ? 'gap-2' : 'gap-3 lg:sticky lg:top-[68px]'
+        mobileFit ? 'gap-2' : 'gap-2.5'
       }`}
     >
-      {/* Preview Stage (fits 9:16 naturally and contains any custom ukuran via object-contain) */}
-      <div className={`relative ${stageWidthCls} aspect-[9/16] rounded-xl overflow-hidden bg-[#0b0d0f] border border-[#2a2f36] shadow-2xl shadow-black/50`}>
+      {/* Preview Stage (fits 9:16 completely inside viewport and contains custom ukuran via object-contain) */}
+      <div
+        data-testid="preview-stage"
+        className={`relative ${stageSizeCls} rounded-xl overflow-hidden bg-[#0b0d0f] border border-[#2a2f36] shadow-2xl shadow-black/50`}
+      >
         {/* Persistent canvas required verbatim by built-in engine.js ("out") */}
         <canvas
           id="out"
@@ -160,11 +296,16 @@ export function EnginePreview({
         )}
       </div>
 
-      {/* Timeline slider, transport buttons, low-res toggle, and scene jump buttons */}
-      <div className={`${ctrlWidthCls} flex flex-col gap-2`}>
+      {/* Timeline slider, transport buttons, optional quality controls (HP), and scene jump buttons */}
+      <div className={`${ctrlWidthCls} flex flex-col gap-1.5`}>
         <div className="flex items-center justify-between gap-2 text-xs text-[#9aa3ad]">
           <span className="truncate">
-            Adegan {activeShotIndex + 1} · {isSkillActive ? (skillName || 'Skill Kustom') : getAngleLabel(activeShot.angle)}
+            Adegan {activeShotIndex + 1} ·{' '}
+            {sceneJumpItems?.[activeShotIndex]?.label
+              ? sceneJumpItems[activeShotIndex].label
+              : isSkillActive
+                ? skillName || 'Skill Kustom'
+                : getAngleLabel(activeShot.angle)}
           </span>
           <span className="font-mono tabular-nums text-[#e5e7eb] shrink-0">
             {formatTimecode(currentFrame, timeline.fps)} · {currentFrame + 1}/{timeline.totalFrames}
@@ -186,7 +327,7 @@ export function EnginePreview({
             value={Math.min(currentFrame, maxFrame)}
             disabled={controlsDisabled || maxFrame <= 0}
             onChange={(e) => onScrubFrame(Number(e.target.value))}
-            className="w-full h-9 accent-[#ffd23f] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+            className="w-full h-7 accent-[#ffd23f] cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
           />
         </div>
 
@@ -197,7 +338,7 @@ export function EnginePreview({
             onClick={() => onStepFrame(-1)}
             disabled={controlsDisabled || currentFrame <= 0}
             aria-label="Frame sebelumnya"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg bg-[#1c2026] border border-[#2c323b] text-[#e5e7eb] hover:bg-[#252a32] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="min-h-[42px] min-w-[44px] flex items-center justify-center rounded-lg bg-[#1c2026] border border-[#2c323b] text-[#e5e7eb] hover:bg-[#252a32] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             <ChevronLeft className="w-5 h-5" aria-hidden="true" />
           </button>
@@ -207,7 +348,7 @@ export function EnginePreview({
             onClick={onTogglePlay}
             disabled={controlsDisabled}
             aria-pressed={isPlaying}
-            className={`min-h-[44px] inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
+            className={`min-h-[42px] inline-flex items-center justify-center gap-2 px-5 py-2 rounded-lg text-sm font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-40 disabled:cursor-not-allowed ${
               isPlaying
                 ? 'bg-[#2a2f36] text-[#f3f4f6] border border-[#3c434d] hover:bg-[#333942]'
                 : 'bg-[#ffd23f] text-[#1c1408] hover:bg-[#ffdc66]'
@@ -231,121 +372,82 @@ export function EnginePreview({
             onClick={() => onStepFrame(1)}
             disabled={controlsDisabled || currentFrame >= maxFrame}
             aria-label="Frame berikutnya"
-            className="min-h-[44px] min-w-[44px] flex items-center justify-center rounded-lg bg-[#1c2026] border border-[#2c323b] text-[#e5e7eb] hover:bg-[#252a32] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
+            className="min-h-[42px] min-w-[44px] flex items-center justify-center rounded-lg bg-[#1c2026] border border-[#2c323b] text-[#e5e7eb] hover:bg-[#252a32] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             <ChevronRight className="w-5 h-5" aria-hidden="true" />
           </button>
         </div>
 
-        {/* Preview quality selector (Penuh, 360p, 180p, 144p, 90p) and preview FPS cap */}
-        <div className="space-y-2 pt-0.5">
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[#9aa3ad]">
-              <span>Kualitas pratinjau</span>
-              <span
-                data-testid="preview-resolution-label"
-                className="font-mono tabular-nums text-[#d1d5db]"
-              >
-                {previewSize[0]}×{previewSize[1]}
-              </span>
-            </div>
-            <div
-              role="group"
-              aria-label="Pilih kualitas pratinjau"
-              className="grid grid-cols-5 gap-1"
-            >
-              {PREVIEW_QUALITY_OPTIONS.map((opt) => {
-                const isSelected = previewQuality === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    data-testid={`quality-${opt.id}`}
-                    onClick={() => onSelectPreviewQuality(opt.id)}
-                    disabled={controlsDisabled}
-                    aria-pressed={isSelected}
-                    title={opt.label}
-                    className={`${smallBtnMinH} px-1 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                      isSelected
-                        ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
-                        : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
-                    }`}
-                  >
-                    {opt.shortLabel}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2 text-[11px] text-[#9aa3ad]">
-              <span>FPS pratinjau (hemat CPU)</span>
-              <span
-                data-testid="preview-fps-label"
-                className="font-mono tabular-nums text-[#d1d5db]"
-              >
-                {effectiveFps} FPS
-              </span>
-            </div>
-            <div
-              role="group"
-              aria-label="Pilih FPS pratinjau"
-              className="grid grid-cols-3 gap-1.5"
-            >
-              {PREVIEW_FPS_OPTIONS.map((opt) => {
-                const isSelected = previewFpsCap === opt.id;
-                return (
-                  <button
-                    key={String(opt.id)}
-                    type="button"
-                    data-testid={`fps-cap-${String(opt.id)}`}
-                    onClick={() => onSelectPreviewFpsCap(opt.id)}
-                    disabled={controlsDisabled}
-                    aria-pressed={isSelected}
-                    title={opt.label}
-                    className={`${mobileFit ? 'min-h-[44px]' : 'min-h-[36px]'} px-2 py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed ${
-                      isSelected
-                        ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
-                        : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
-                    }`}
-                  >
-                    {opt.shortLabel}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        </div>
+        {/* Keep quality controls inline on Mode HP; Mode Desktop renders them in the leftmost sidebar */}
+        {!hideQualityControls && (
+          <PreviewQualityControls
+            previewSize={previewSize}
+            previewQuality={previewQuality}
+            previewFpsCap={previewFpsCap}
+            nativeFps={timeline.fps}
+            disabled={controlsDisabled}
+            mobileFit={mobileFit}
+            onSelectPreviewQuality={onSelectPreviewQuality}
+            onSelectPreviewFpsCap={onSelectPreviewFpsCap}
+          />
+        )}
 
         {/* Scene jump buttons (Adegan 1, 2, ...) */}
         <div
           role="group"
           aria-label="Loncat ke adegan"
-          className="flex flex-wrap items-center gap-2 pt-0.5"
+          className={`flex flex-wrap items-center gap-1.5 pt-0.5 ${
+            mobileFit ? '' : 'max-h-[76px] overflow-y-auto'
+          }`}
         >
-          {shots.map((shot, idx) => {
-            const isActive = idx === activeShotIndex;
-            return (
-              <button
-                key={`jump-${shot.angle}-${idx}`}
-                type="button"
-                onClick={() => onSelectShot(idx)}
-                disabled={controlsDisabled}
-                aria-pressed={isActive}
-                title={`Adegan ${idx + 1} — ${getAngleLabel(shot.angle)} (${shot.durasi} dtk)`}
-                className={`${mobileFit ? 'min-h-[44px]' : 'min-h-[40px]'} px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
-                  isActive
-                    ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
-                    : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
-                }`}
-              >
-                Adegan {idx + 1}
-              </button>
-            );
-          })}
+          {sceneJumpItems
+            ? sceneJumpItems.map((scene, idx) => {
+                const isActive = idx === activeShotIndex;
+                const durLabel =
+                  typeof scene.durationSeconds === 'number'
+                    ? ` (${scene.durationSeconds.toFixed(1)} dtk)`
+                    : '';
+                return (
+                  <button
+                    key={`jump-pkg-${idx}`}
+                    type="button"
+                    onClick={() => onSelectShot(idx)}
+                    disabled={controlsDisabled}
+                    aria-pressed={isActive}
+                    title={`Adegan ${idx + 1} — ${scene.label}${durLabel}`}
+                    className={`${mobileFit ? 'min-h-[44px] px-3' : 'min-h-[32px] px-2.5'} py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
+                      isActive
+                        ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                        : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
+                    }`}
+                  >
+                    Adegan {idx + 1}
+                  </button>
+                );
+              })
+            : shots.map((shot, idx) => {
+                const isActive = idx === activeShotIndex;
+                return (
+                  <button
+                    key={`jump-${shot.angle}-${idx}`}
+                    type="button"
+                    onClick={() => onSelectShot(idx)}
+                    disabled={controlsDisabled}
+                    aria-pressed={isActive}
+                    title={`Adegan ${idx + 1} — ${getAngleLabel(shot.angle)} (${shot.durasi} dtk)`}
+                    className={`${mobileFit ? 'min-h-[44px] px-3' : 'min-h-[32px] px-2.5'} py-1 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
+                      isActive
+                        ? 'bg-[#2a2414] border-[#ffd23f] text-[#ffd23f]'
+                        : 'bg-[#1c2026] border-[#2c323b] text-[#d1d5db] hover:bg-[#262b33]'
+                    }`}
+                  >
+                    Adegan {idx + 1}
+                  </button>
+                );
+              })}
         </div>
       </div>
     </section>
   );
 }
+

@@ -555,7 +555,7 @@ async function callOpenAICompatible(
     if (env.APP_URL?.trim()) {
       headers['HTTP-Referer'] = env.APP_URL.trim();
     }
-    headers['X-Title'] = 'Studio Cerita 9:16';
+    headers['X-Title'] = 'UsupStudioRendering';
   }
 
   const hasImages = Boolean(req.images && req.images.length > 0);

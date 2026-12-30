@@ -13,12 +13,16 @@ interface RenderPanelProps {
   hasAudio: boolean;
   h264Supported: boolean;
   h264Reason: string | null;
+  audioEncoderSupported?: boolean;
+  audioEncoderReason?: string | null;
+  webmSupported?: boolean;
   renderState: RenderState;
   progress: RenderProgress | null;
   wakeLockActive: boolean;
   errorMessage: string | null;
-  result: RenderMp4Result | null;
+  result: (RenderMp4Result & { format?: 'mp4' | 'webm' }) | null;
   onStartRender: () => void;
+  onStartWebmRender?: () => void;
   onCancelRender: () => void;
 }
 
@@ -30,16 +34,22 @@ export function RenderPanel({
   hasAudio,
   h264Supported,
   h264Reason,
+  audioEncoderSupported = true,
+  audioEncoderReason = null,
+  webmSupported = false,
   renderState,
   progress,
   wakeLockActive,
   errorMessage,
   result,
   onStartRender,
+  onStartWebmRender,
   onCancelRender,
 }: RenderPanelProps) {
   const isRendering = renderState === 'rendering';
   const canStart = engineReady && h264Supported && !isRendering;
+  const canStartWebm = Boolean(engineReady && webmSupported && onStartWebmRender && !isRendering);
+  const resultExtLabel = result?.format === 'webm' ? 'WebM' : 'MP4';
 
   return (
     <section
@@ -73,6 +83,17 @@ export function RenderPanel({
         </div>
       )}
 
+      {/* AudioEncoder (AAC) notice when audio is attached but AAC unsupported */}
+      {h264Supported && hasAudio && !audioEncoderSupported && audioEncoderReason && (
+        <div
+          role="status"
+          className="rounded-lg bg-[#251f11] border border-[#6b531b] px-4 py-2.5 flex items-start gap-2.5 text-[#fde68a]"
+        >
+          <AlertTriangle className="w-4 h-4 text-[#fbbf24] shrink-0 mt-0.5" aria-hidden="true" />
+          <p className="text-xs leading-relaxed">{audioEncoderReason}</p>
+        </div>
+      )}
+
       {/* Primary action or progress */}
       {!isRendering ? (
         <div className="flex flex-wrap items-center gap-2.5">
@@ -83,8 +104,21 @@ export function RenderPanel({
             className="min-h-[44px] flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg bg-[#ffd23f] text-[#1c1408] text-sm font-semibold hover:bg-[#ffdc66] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
           >
             <Film className="w-4 h-4" aria-hidden="true" />
-            {result ? 'Render Ulang MP4' : 'Render MP4'}
+            {result && result.format !== 'webm' ? 'Render Ulang MP4' : 'Render MP4'}
           </button>
+
+          {!h264Supported && onStartWebmRender && (
+            <button
+              type="button"
+              data-testid="btn-render-webm"
+              onClick={onStartWebmRender}
+              disabled={!canStartWebm}
+              className="min-h-[44px] flex-1 sm:flex-none inline-flex items-center justify-center gap-2 px-5 py-2.5 rounded-lg bg-[#162933] border border-[#2d586b] text-sm font-semibold text-[#bae6fd] hover:bg-[#1c3442] disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <Film className="w-4 h-4" aria-hidden="true" />
+              Ekspor WebM
+            </button>
+          )}
         </div>
       ) : (
         <div
@@ -169,7 +203,7 @@ export function RenderPanel({
           <div className="flex items-start gap-2.5 text-xs text-[#bbf7d0]">
             <CheckCircle2 className="w-4 h-4 text-[#4ade80] shrink-0 mt-0.5" aria-hidden="true" />
             <div className="space-y-0.5">
-              <p className="font-semibold text-[#d1fae5]">Video MP4 siap diunduh</p>
+              <p className="font-semibold text-[#d1fae5]">Video {resultExtLabel} siap diunduh</p>
               <p className="font-mono tabular-nums text-[#9aa3ad]">
                 {result.width}×{result.height} · {result.fps} FPS · {result.totalFrames} frame ·{' '}
                 {result.durationSeconds.toFixed(1)} dtk ·{' '}
@@ -189,7 +223,7 @@ export function RenderPanel({
               controls
               playsInline
               preload="auto"
-              aria-label="Pemutar video hasil render MP4"
+              aria-label={`Pemutar video hasil render ${resultExtLabel}`}
               className="block w-full max-h-[370px] object-contain"
             />
           </div>
@@ -202,7 +236,7 @@ export function RenderPanel({
               className="min-h-[44px] w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-lg bg-[#ffd23f] text-[#1c1408] text-sm font-semibold hover:bg-[#ffdc66] transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-4 h-4" aria-hidden="true" />
-              Unduh MP4
+              Unduh {resultExtLabel}
             </a>
           </div>
         </div>

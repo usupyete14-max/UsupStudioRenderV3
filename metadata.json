@@ -1,6 +1,6 @@
 {
-  "name": "Remix Remix Studio Cerita 9:16",
-  "description": "Aplikasi browser untuk merender video animasi vertikal 9:16 dari JSON menggunakan mesin WebGL2 tanpa server.",
+  "name": "UsupStudioRendering",
+  "description": "UsupStudioRendering: aplikasi browser untuk merender video animasi vertikal 9:16 dari JSON menggunakan mesin WebGL2. Dikembangkan oleh Usupdev.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"

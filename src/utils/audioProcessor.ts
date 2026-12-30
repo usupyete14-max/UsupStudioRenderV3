@@ -1,5 +1,12 @@
 import { Quality, canEncodeAudio } from 'mediabunny';
-import { copySamplesToTargetLength, isSupportedAudioFile } from './audioHelpers';
+import {
+  clampSfxStartSeconds,
+  clampVolume,
+  copySamplesToTargetLength,
+  isSupportedAudioFile,
+  mixAudioTracksToChannel,
+  resampleLinear,
+} from './audioHelpers';
 
 export const DEFAULT_AAC_BITRATE = 128_000;
 
@@ -11,6 +18,13 @@ export interface NarratorAudioAsset {
   sampleRate: number;
   numberOfChannels: number;
   buffer: AudioBuffer;
+}
+
+export interface SfxAudioClip {
+  id: string;
+  asset: NarratorAudioAsset;
+  startSeconds: number;
+  volume: number;
 }
 
 let aacPolyfillRegistered = false;
@@ -278,4 +292,72 @@ export function encodeAudioBufferToWavBlob(buffer: AudioBuffer): Blob {
 
   return new Blob([arrayBuffer], { type: 'audio/wav' });
 }
+
+/**
+ * Mixes an optional narrator AudioBuffer together with zero or more SFX clips
+ * (each with its own startSeconds and volume 0..1) into a single AudioBuffer
+ * matching totalDurationSeconds for AAC muxing during MP4 rendering.
+ */
+export function buildMixedAudioBuffer(
+  narrationBuffer: AudioBuffer | null,
+  sfxClips: SfxAudioClip[],
+  totalDurationSeconds: number,
+  fallbackSampleRate = 48_000,
+): AudioBuffer | null {
+  if (!narrationBuffer && sfxClips.length === 0) return null;
+
+  const sampleRate =
+    narrationBuffer?.sampleRate ??
+    sfxClips[0]?.asset.sampleRate ??
+    fallbackSampleRate;
+
+  const maxChannels = Math.max(
+    narrationBuffer?.numberOfChannels ?? 0,
+    ...sfxClips.map((c) => c.asset.numberOfChannels),
+  );
+  const numberOfChannels = Math.max(1, Math.min(2, maxChannels || 1));
+  const totalSamples = Math.max(1, Math.round(totalDurationSeconds * sampleRate));
+
+  const mixed = new AudioBuffer({
+    numberOfChannels,
+    length: totalSamples,
+    sampleRate,
+  });
+
+  const channelBuffers: Float32Array[] = Array.from(
+    { length: numberOfChannels },
+    () => new Float32Array(totalSamples),
+  );
+
+  if (narrationBuffer) {
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      const srcCh = Math.min(ch, narrationBuffer.numberOfChannels - 1);
+      const srcData = narrationBuffer.getChannelData(srcCh);
+      const fitted = copySamplesToTargetLength(srcData, totalSamples);
+      channelBuffers[ch].set(fitted, 0);
+    }
+  }
+
+  for (const clip of sfxClips) {
+    const vol = clampVolume(clip.volume);
+    if (vol <= 0) continue;
+    const startSec = clampSfxStartSeconds(clip.startSeconds, totalDurationSeconds);
+    const startSample = Math.max(0, Math.round(startSec * sampleRate));
+    const sfxBuf = clip.asset.buffer;
+
+    for (let ch = 0; ch < numberOfChannels; ch++) {
+      const srcCh = Math.min(ch, sfxBuf.numberOfChannels - 1);
+      const rawSrc = sfxBuf.getChannelData(srcCh);
+      const resampled = resampleLinear(rawSrc, sfxBuf.sampleRate, sampleRate);
+      mixAudioTracksToChannel(channelBuffers[ch], resampled, startSample, vol);
+    }
+  }
+
+  for (let ch = 0; ch < numberOfChannels; ch++) {
+    mixed.copyToChannel(channelBuffers[ch] as Float32Array<ArrayBuffer>, ch);
+  }
+
+  return mixed;
+}
+
 

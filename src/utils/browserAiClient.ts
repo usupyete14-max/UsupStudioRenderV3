@@ -431,7 +431,7 @@ async function callOpenAICompatibleDirect(
     if (typeof window !== 'undefined' && window.location?.origin) {
       headers['HTTP-Referer'] = window.location.origin;
     }
-    headers['X-Title'] = 'Studio Cerita 9:16';
+    headers['X-Title'] = 'UsupStudioRendering';
   }
 
   const hasImages = Boolean(req.images && req.images.length > 0);
@@ -1012,7 +1012,7 @@ export async function listProviderModelsDirect(
     if (typeof window !== 'undefined' && window.location?.origin) {
       headers['HTTP-Referer'] = window.location.origin;
     }
-    headers['X-Title'] = 'Studio Cerita 9:16';
+    headers['X-Title'] = 'UsupStudioRendering';
   }
 
   try {
