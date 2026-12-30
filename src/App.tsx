@@ -361,6 +361,8 @@ export default function App() {
     const res = await fetchAiProviders();
     if (res.ok) {
       setProviders(res.providers);
+    } else if (res.staticHost) {
+      setProviders((prev) => prev.map((p) => ({ ...p, configured: false })));
     }
   }, []);
 

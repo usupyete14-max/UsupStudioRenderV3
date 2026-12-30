@@ -293,7 +293,7 @@ export function SettingsModal({
           <div className="rounded-lg bg-[#12151a] border border-[#262b31] px-3.5 py-2.5 flex items-start gap-2.5">
             <ShieldCheck className="w-4 h-4 text-[#4ade80] shrink-0 mt-0.5" aria-hidden="true" />
             <p className="text-[11px] text-[#b8c0c9] leading-relaxed">
-              API key yang Anda isi disimpan <strong className="font-semibold text-[#e5e7eb]">hanya di browser Anda</strong> (tidak dikirim ke repositori atau disimpan di server). Jika dikosongkan, aplikasi otomatis memakai secret server bila tersedia.
+              API key yang Anda isi disimpan <strong className="font-semibold text-[#e5e7eb]">hanya di browser Anda</strong> (tidak dikirim ke repositori). Di hosting statis seperti GitHub Pages, AI otomatis dipanggil langsung dari browser memakai API key ini.
             </p>
           </div>
 

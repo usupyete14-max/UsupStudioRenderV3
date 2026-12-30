@@ -5,6 +5,17 @@ import {
 } from './skillPackage';
 import type { CapturedShotFrame } from './frameCapture';
 import type { Story } from '../types/story';
+import {
+  dispatchStaticAiEndpoint,
+  hasAnyUserApiKey,
+  isHtmlPayload,
+  isStaticBackendDetected,
+  isStaticHostResponse,
+  listGeminiModelsDirect,
+  markStaticBackendDetected,
+  STATIC_HOST_NO_KEY_MESSAGE,
+  stripHtmlToText,
+} from './browserAiClient';
 
 export type AiProviderId = 'gemini' | 'openrouter' | 'groq' | 'openai';
 export type UserApiKeyMap = Partial<Record<AiProviderId, string>>;
@@ -345,6 +356,18 @@ export function extractJsonText(raw: string): string {
 
 export function formatApiError(status: number, rawBody: string): string {
   let detail = '';
+  const looksLikeHtml = isHtmlPayload(rawBody);
+
+  if (looksLikeHtml) {
+    if (status === 405) {
+      return STATIC_HOST_NO_KEY_MESSAGE;
+    }
+    const plain = stripHtmlToText(rawBody).slice(0, 140);
+    return plain
+      ? `Server mengembalikan halaman HTML (${status}): ${plain}`
+      : `Server mengembalikan halaman HTML (${status}). Pastikan API key diisi di Pengaturan jika berjalan di hosting statis.`;
+  }
+
   try {
     const parsed = JSON.parse(rawBody) as { error?: { message?: string } | string; message?: string };
     if (typeof parsed?.error === 'string') {
@@ -360,6 +383,9 @@ export function formatApiError(status: number, rawBody: string): string {
 
   if (detail) {
     return detail;
+  }
+  if (status === 405) {
+    return STATIC_HOST_NO_KEY_MESSAGE;
   }
   if (status === 503) {
     return 'Server AI sedang padat/sibuk sementara (503). Coba lagi atau pilih penyedia/model lain di Pengaturan.';
@@ -389,14 +415,27 @@ export function summarizeFallbackTrail(
 export async function fetchAiProviders(
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
-): Promise<{ ok: true; providers: AiProviderInfo[] } | { ok: false; message: string }> {
+): Promise<
+  | { ok: true; providers: AiProviderInfo[] }
+  | { ok: false; message: string; staticHost?: boolean }
+> {
   try {
     const response = await fetchImpl(AI_PROVIDERS_ENDPOINT, { method: 'GET', signal });
+    const contentType = response.headers?.get?.('content-type') ?? '';
     if (!response.ok) {
       const bodyText = await response.text().catch(() => '');
+      if (isStaticHostResponse(response.status, contentType, bodyText)) {
+        markStaticBackendDetected();
+        return { ok: false, staticHost: true, message: STATIC_HOST_NO_KEY_MESSAGE };
+      }
       return { ok: false, message: formatApiError(response.status, bodyText) };
     }
-    const payload = (await response.json()) as { providers?: AiProviderInfo[] };
+    const rawText = await response.text();
+    if (isStaticHostResponse(response.status, contentType, rawText)) {
+      markStaticBackendDetected();
+      return { ok: false, staticHost: true, message: STATIC_HOST_NO_KEY_MESSAGE };
+    }
+    const payload = JSON.parse(rawText) as { providers?: AiProviderInfo[] };
     if (!Array.isArray(payload.providers) || payload.providers.length === 0) {
       return { ok: false, message: 'Daftar penyedia AI tidak tersedia.' };
     }
@@ -417,6 +456,11 @@ export async function fetchAvailableGeminiModels(
   signal?: AbortSignal,
   userApiKeys?: UserApiKeyMap,
 ): Promise<{ ok: true; models: GeminiModelOption[] } | { ok: false; message: string }> {
+  const browserGeminiKey = userApiKeys?.gemini?.trim() ?? '';
+  if (isStaticBackendDetected() && browserGeminiKey) {
+    return listGeminiModelsDirect(browserGeminiKey, fetchImpl, signal);
+  }
+
   let response: Response;
   try {
     const extraHeaders = buildUserKeyHeaders(userApiKeys);
@@ -426,6 +470,9 @@ export async function fetchAvailableGeminiModels(
       signal,
     });
   } catch (err) {
+    if (browserGeminiKey) {
+      return listGeminiModelsDirect(browserGeminiKey, fetchImpl, signal);
+    }
     return {
       ok: false,
       message:
@@ -435,6 +482,7 @@ export async function fetchAvailableGeminiModels(
     };
   }
 
+  const contentType = response.headers?.get?.('content-type') ?? '';
   if (!response.ok) {
     let bodyText = '';
     try {
@@ -442,15 +490,36 @@ export async function fetchAvailableGeminiModels(
     } catch {
       // ignore
     }
+    if (isStaticHostResponse(response.status, contentType, bodyText)) {
+      markStaticBackendDetected();
+      if (browserGeminiKey) {
+        return listGeminiModelsDirect(browserGeminiKey, fetchImpl, signal);
+      }
+      return { ok: false, message: STATIC_HOST_NO_KEY_MESSAGE };
+    }
     return {
       ok: false,
       message: formatApiError(response.status, bodyText),
     };
   }
 
+  let rawText = '';
+  try {
+    rawText = await response.text();
+  } catch {
+    return { ok: false, message: 'Respons daftar model tidak valid.' };
+  }
+  if (isStaticHostResponse(response.status, contentType, rawText)) {
+    markStaticBackendDetected();
+    if (browserGeminiKey) {
+      return listGeminiModelsDirect(browserGeminiKey, fetchImpl, signal);
+    }
+    return { ok: false, message: STATIC_HOST_NO_KEY_MESSAGE };
+  }
+
   let payload: unknown;
   try {
-    payload = await response.json();
+    payload = JSON.parse(rawText);
   } catch {
     return {
       ok: false,
@@ -639,6 +708,11 @@ async function postJsonToServer(
   signal?: AbortSignal,
   userApiKeys?: UserApiKeyMap,
 ): Promise<{ ok: true; payload: ServerAiSuccessPayload } | { ok: false; aborted: boolean; message: string }> {
+  // On static hosts (e.g. GitHub Pages) detected earlier, call the AI provider directly from the browser.
+  if (isStaticBackendDetected() && hasAnyUserApiKey(userApiKeys)) {
+    return dispatchStaticAiEndpoint(endpoint, body, userApiKeys, fetchImpl, signal);
+  }
+
   let response: Response;
   try {
     response = await fetchImpl(endpoint, {
@@ -664,13 +738,24 @@ async function postJsonToServer(
     };
   }
 
+  const contentType = response.headers?.get?.('content-type') ?? '';
   if (!response.ok) {
     const bodyText = await response.text().catch(() => '');
+    if (isStaticHostResponse(response.status, contentType, bodyText)) {
+      markStaticBackendDetected();
+      return dispatchStaticAiEndpoint(endpoint, body, userApiKeys, fetchImpl, signal);
+    }
     return { ok: false, aborted: false, message: formatApiError(response.status, bodyText) };
   }
 
+  const rawText = await response.text().catch(() => '');
+  if (isStaticHostResponse(response.status, contentType, rawText)) {
+    markStaticBackendDetected();
+    return dispatchStaticAiEndpoint(endpoint, body, userApiKeys, fetchImpl, signal);
+  }
+
   try {
-    const payload = (await response.json()) as ServerAiSuccessPayload;
+    const payload = JSON.parse(rawText) as ServerAiSuccessPayload;
     return { ok: true, payload };
   } catch {
     return {

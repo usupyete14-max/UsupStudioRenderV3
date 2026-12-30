@@ -16,6 +16,13 @@ import {
   type SkillPackage,
 } from './skillPackage';
 import type { CapturedShotFrame } from './frameCapture';
+import {
+  dispatchStaticAiEndpoint,
+  hasAnyUserApiKey,
+  isStaticBackendDetected,
+  isStaticHostResponse,
+  markStaticBackendDetected,
+} from './browserAiClient';
 
 export const AI_AUTO_STUDY_ENDPOINT = '/api/ai/auto/study';
 export const AI_AUTO_CREATE_SKILL_ENDPOINT = '/api/ai/auto/create-skill';
@@ -591,6 +598,11 @@ async function postAutoJson(
   signal?: AbortSignal,
   userApiKeys?: UserApiKeyMap,
 ): Promise<{ ok: true; payload: ServerAiPayload } | { ok: false; aborted: boolean; message: string }> {
+  // On static hosts (e.g. GitHub Pages) detected earlier, call the AI provider directly from the browser.
+  if (isStaticBackendDetected() && hasAnyUserApiKey(userApiKeys)) {
+    return dispatchStaticAiEndpoint(endpoint, body, userApiKeys, fetchImpl, signal);
+  }
+
   let response: Response;
   try {
     response = await fetchImpl(endpoint, {
@@ -615,12 +627,25 @@ async function postAutoJson(
           : 'Gagal menghubungi server.',
     };
   }
+
+  const contentType = response.headers?.get?.('content-type') ?? '';
   if (!response.ok) {
     const text = await response.text().catch(() => '');
+    if (isStaticHostResponse(response.status, contentType, text)) {
+      markStaticBackendDetected();
+      return dispatchStaticAiEndpoint(endpoint, body, userApiKeys, fetchImpl, signal);
+    }
     return { ok: false, aborted: false, message: formatApiError(response.status, text) };
   }
+
+  const rawText = await response.text().catch(() => '');
+  if (isStaticHostResponse(response.status, contentType, rawText)) {
+    markStaticBackendDetected();
+    return dispatchStaticAiEndpoint(endpoint, body, userApiKeys, fetchImpl, signal);
+  }
+
   try {
-    const payload = (await response.json()) as ServerAiPayload;
+    const payload = JSON.parse(rawText) as ServerAiPayload;
     return { ok: true, payload };
   } catch {
     return { ok: false, aborted: false, message: 'Respons server tidak valid.' };

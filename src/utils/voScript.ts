@@ -9,6 +9,13 @@ import {
   type FallbackTrailItem,
   type UserApiKeyMap,
 } from './geminiStory';
+import {
+  dispatchStaticAiEndpoint,
+  hasAnyUserApiKey,
+  isStaticBackendDetected,
+  isStaticHostResponse,
+  markStaticBackendDetected,
+} from './browserAiClient';
 
 export const AI_VO_SCRIPT_ENDPOINT = '/api/ai/vo-script';
 
@@ -238,53 +245,113 @@ export async function generateVoScript(
     };
   }
 
-  let response: Response;
-  try {
-    response = await fetchImpl(AI_VO_SCRIPT_ENDPOINT, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...buildUserKeyHeaders(userApiKeys),
-      },
-      body: JSON.stringify({
-        script: trimmedScript,
-        studyJson: studyJson?.trim() || undefined,
-        storyJson: storyJson?.trim() || undefined,
-        voiceStyle,
-        voMode,
-        provider,
-        model: model.trim().replace(/^models\//, '') || DEFAULT_GEMINI_MODEL,
-      }),
-      signal,
-    });
-  } catch (err) {
-    if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
-      return { ok: false, reason: 'aborted', message: 'Pembuatan script VO dibatalkan.' };
-    }
-    return {
-      ok: false,
-      reason: 'api',
-      message:
-        err instanceof Error
-          ? `Gagal menghubungi server VO: ${err.message}`
-          : 'Gagal menghubungi server untuk membuat script VO.',
-    };
-  }
-
-  if (!response.ok) {
-    const errText = await response.text().catch(() => '');
-    return {
-      ok: false,
-      reason: 'api',
-      message: formatApiError(response.status, errText),
-    };
-  }
+  const requestBody: Record<string, unknown> = {
+    script: trimmedScript,
+    studyJson: studyJson?.trim() || undefined,
+    storyJson: storyJson?.trim() || undefined,
+    voiceStyle,
+    voMode,
+    provider,
+    model: model.trim().replace(/^models\//, '') || DEFAULT_GEMINI_MODEL,
+  };
 
   let payload: ServerVoPayload;
-  try {
-    payload = (await response.json()) as ServerVoPayload;
-  } catch {
-    return { ok: false, reason: 'api', message: 'Respons server script VO tidak valid.' };
+  if (isStaticBackendDetected() && hasAnyUserApiKey(userApiKeys)) {
+    const directRes = await dispatchStaticAiEndpoint(
+      AI_VO_SCRIPT_ENDPOINT,
+      requestBody,
+      userApiKeys,
+      fetchImpl,
+      signal,
+    );
+    if (!directRes.ok) {
+      return {
+        ok: false,
+        reason: directRes.aborted ? 'aborted' : 'api',
+        message: directRes.message,
+      };
+    }
+    payload = directRes.payload;
+  } else {
+    let response: Response;
+    try {
+      response = await fetchImpl(AI_VO_SCRIPT_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...buildUserKeyHeaders(userApiKeys),
+        },
+        body: JSON.stringify(requestBody),
+        signal,
+      });
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+        return { ok: false, reason: 'aborted', message: 'Pembuatan script VO dibatalkan.' };
+      }
+      return {
+        ok: false,
+        reason: 'api',
+        message:
+          err instanceof Error
+            ? `Gagal menghubungi server VO: ${err.message}`
+            : 'Gagal menghubungi server untuk membuat script VO.',
+      };
+    }
+
+    const contentType = response.headers?.get?.('content-type') ?? '';
+    if (!response.ok) {
+      const errText = await response.text().catch(() => '');
+      if (isStaticHostResponse(response.status, contentType, errText)) {
+        markStaticBackendDetected();
+        const directRes = await dispatchStaticAiEndpoint(
+          AI_VO_SCRIPT_ENDPOINT,
+          requestBody,
+          userApiKeys,
+          fetchImpl,
+          signal,
+        );
+        if (!directRes.ok) {
+          return {
+            ok: false,
+            reason: directRes.aborted ? 'aborted' : 'api',
+            message: directRes.message,
+          };
+        }
+        payload = directRes.payload;
+      } else {
+        return {
+          ok: false,
+          reason: 'api',
+          message: formatApiError(response.status, errText),
+        };
+      }
+    } else {
+      const rawText = await response.text().catch(() => '');
+      if (isStaticHostResponse(response.status, contentType, rawText)) {
+        markStaticBackendDetected();
+        const directRes = await dispatchStaticAiEndpoint(
+          AI_VO_SCRIPT_ENDPOINT,
+          requestBody,
+          userApiKeys,
+          fetchImpl,
+          signal,
+        );
+        if (!directRes.ok) {
+          return {
+            ok: false,
+            reason: directRes.aborted ? 'aborted' : 'api',
+            message: directRes.message,
+          };
+        }
+        payload = directRes.payload;
+      } else {
+        try {
+          payload = JSON.parse(rawText) as ServerVoPayload;
+        } catch {
+          return { ok: false, reason: 'api', message: 'Respons server script VO tidak valid.' };
+        }
+      }
+    }
   }
 
   const parsed = parseVoScriptResponse(payload.text ?? '');
