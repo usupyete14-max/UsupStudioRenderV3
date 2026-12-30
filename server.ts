@@ -33,6 +33,7 @@ import {
   sanitizeProviderId,
   sanitizeUserApiKeys,
   type AiImageInput,
+  type AiProviderId,
   type EnvLike,
 } from './server/aiProviders.ts';
 import { BEBAS_SKILL_TEMPLATE } from './server/bebasSkillTemplate.ts';
@@ -150,6 +151,48 @@ function sendRouteError(res: Response, err: unknown, fallbackProvider = 'gemini'
             formatUpstreamError(sanitizeProviderId(fallbackProvider), safeStatus, '').message,
         };
   res.status(formatted.status).json({ error: { message: formatted.message } });
+}
+
+function isPayloadTooLargeError(err: unknown): boolean {
+  const rec = typeof err === 'object' && err !== null ? (err as Record<string, unknown>) : {};
+  const status = typeof rec.status === 'number' ? rec.status : 0;
+  const msg = err instanceof Error ? err.message : String(err);
+  return status === 413 || /request too large|tokens per minute|payload too large/i.test(msg);
+}
+
+async function invokeWithCompactFallback(options: {
+  preferredProvider: AiProviderId;
+  preferredModel?: unknown;
+  env: EnvLike;
+  requireVision?: boolean;
+  buildRequest: (compact: boolean) => {
+    systemInstruction: string;
+    prompt: string;
+    images?: AiImageInput[];
+    timeoutMs?: number;
+  };
+}) {
+  const startCompact = options.preferredProvider === 'groq';
+  try {
+    return await invokeAiWithFallback({
+      preferredProvider: options.preferredProvider,
+      preferredModel: options.preferredModel,
+      env: options.env,
+      requireVision: options.requireVision,
+      request: options.buildRequest(startCompact),
+    });
+  } catch (err) {
+    if (!startCompact && isPayloadTooLargeError(err)) {
+      return await invokeAiWithFallback({
+        preferredProvider: options.preferredProvider,
+        preferredModel: options.preferredModel,
+        env: options.env,
+        requireVision: options.requireVision,
+        request: options.buildRequest(true),
+      });
+    }
+    throw err;
+  }
 }
 
 function sanitizeReviewImages(raw: unknown): AiImageInput[] {
@@ -387,15 +430,16 @@ app.post('/api/ai/plan', async (req: Request, res: Response) => {
 
   const preferredProvider = sanitizeProviderId(body.provider);
   const env = resolveRequestEnv(req, preferredProvider);
+  const script = body.script;
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       env,
-      request: {
+      buildRequest: (compact) => ({
         systemInstruction: buildPlanSystemInstruction(),
-        prompt: buildPlanPrompt(body.script),
-      },
+        prompt: buildPlanPrompt(compact ? script.slice(0, 3_500) : script),
+      }),
     });
     res.json(result);
   } catch (err) {
@@ -441,16 +485,19 @@ async function handleGenerateStory(req: Request, res: Response) {
     }
   }
 
-  const scenePlan =
+  const rawScenePlan =
     typeof body.scenePlan === 'string' && body.scenePlan.trim()
       ? body.scenePlan.slice(0, MAX_PLAN_CHARS)
       : undefined;
 
-  let prompt = skillContext
-    ? scenePlan
-      ? buildAutoJsonWithStudyPrompt(script, scenePlan)
-      : buildSkillJsonPrompt(script)
-    : buildJsonInitialPrompt(script, scenePlan);
+  let repairMeta: {
+    previousJson: string;
+    location: string;
+    message: string;
+    snippet?: string;
+    repairAttempt: number;
+    maxRepairs: number;
+  } | null = null;
 
   if (
     typeof body.previousJson === 'string' &&
@@ -465,43 +512,29 @@ async function handleGenerateStory(req: Request, res: Response) {
       return;
     }
     const errPayload = body.validationError as ValidationErrorPayload;
-    const location =
-      typeof errPayload.location === 'string' ? errPayload.location.slice(0, 200) : 'JSON';
-    const message =
-      typeof errPayload.message === 'string'
-        ? errPayload.message.slice(0, 500)
-        : 'Format JSON tidak valid.';
-    const snippet =
-      typeof errPayload.snippet === 'string' ? errPayload.snippet.slice(0, 600) : undefined;
-    const repairAttempt =
-      typeof body.repairAttempt === 'number' && Number.isFinite(body.repairAttempt)
-        ? Math.max(1, Math.min(10, Math.floor(body.repairAttempt)))
-        : 1;
-    const maxRepairs =
-      typeof body.maxRepairs === 'number' && Number.isFinite(body.maxRepairs)
-        ? Math.max(1, Math.min(10, Math.floor(body.maxRepairs)))
-        : 3;
-
-    prompt = skillContext
-      ? buildSkillRepairPrompt(script, body.previousJson, { location, message }, repairAttempt, maxRepairs)
-      : buildJsonRepairPrompt(
-          script,
-          body.previousJson,
-          { location, message, snippet },
-          repairAttempt,
-          maxRepairs,
-        );
+    repairMeta = {
+      previousJson: body.previousJson,
+      location:
+        typeof errPayload.location === 'string' ? errPayload.location.slice(0, 200) : 'JSON',
+      message:
+        typeof errPayload.message === 'string'
+          ? errPayload.message.slice(0, 500)
+          : 'Format JSON tidak valid.',
+      snippet:
+        typeof errPayload.snippet === 'string' ? errPayload.snippet.slice(0, 600) : undefined,
+      repairAttempt:
+        typeof body.repairAttempt === 'number' && Number.isFinite(body.repairAttempt)
+          ? Math.max(1, Math.min(10, Math.floor(body.repairAttempt)))
+          : 1,
+      maxRepairs:
+        typeof body.maxRepairs === 'number' && Number.isFinite(body.maxRepairs)
+          ? Math.max(1, Math.min(10, Math.floor(body.maxRepairs)))
+          : 3,
+    };
   }
 
-  let systemInstruction = '';
-  if (skillContext) {
-    systemInstruction = buildSkillJsonSystemInstruction(
-      skillContext.name,
-      skillContext.skillMd,
-      skillContext.sampleJson,
-    );
-  } else {
-    let panduanJson = '';
+  let panduanJson = '';
+  if (!skillContext) {
     try {
       panduanJson = readPanduanJson();
     } catch {
@@ -510,17 +543,60 @@ async function handleGenerateStory(req: Request, res: Response) {
       });
       return;
     }
-    systemInstruction = buildJsonSystemInstruction(panduanJson);
   }
 
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       env,
-      request: {
-        systemInstruction,
-        prompt,
+      buildRequest: (compact) => {
+        const safeScript = compact ? script.slice(0, 3_500) : script;
+        const safePlan = rawScenePlan
+          ? compact
+            ? rawScenePlan.slice(0, 4_000)
+            : rawScenePlan
+          : undefined;
+        let prompt = skillContext
+          ? safePlan
+            ? buildAutoJsonWithStudyPrompt(safeScript, safePlan)
+            : buildSkillJsonPrompt(safeScript)
+          : buildJsonInitialPrompt(safeScript, safePlan);
+
+        if (repairMeta) {
+          const safePrevJson = compact
+            ? repairMeta.previousJson.slice(0, 6_000)
+            : repairMeta.previousJson;
+          prompt = skillContext
+            ? buildSkillRepairPrompt(
+                safeScript,
+                safePrevJson,
+                { location: repairMeta.location, message: repairMeta.message },
+                repairMeta.repairAttempt,
+                repairMeta.maxRepairs,
+              )
+            : buildJsonRepairPrompt(
+                safeScript,
+                safePrevJson,
+                {
+                  location: repairMeta.location,
+                  message: repairMeta.message,
+                  snippet: repairMeta.snippet,
+                },
+                repairMeta.repairAttempt,
+                repairMeta.maxRepairs,
+              );
+        }
+
+        const systemInstruction = skillContext
+          ? buildSkillJsonSystemInstruction(
+              skillContext.name,
+              compact ? skillContext.skillMd.slice(0, 2_800) : skillContext.skillMd,
+              compact ? skillContext.sampleJson.slice(0, 2_800) : skillContext.sampleJson,
+            )
+          : buildJsonSystemInstruction(compact ? '' : panduanJson, compact);
+
+        return { systemInstruction, prompt };
       },
     });
     res.json(result);
@@ -581,17 +657,25 @@ app.post('/api/ai/review', async (req: Request, res: Response) => {
       ? Math.max(1, Math.min(5, Math.floor(body.maxRounds)))
       : 2;
 
+  const script = body.script;
+  const currentJson = body.currentJson;
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       requireVision: true,
       env,
-      request: {
-        systemInstruction: buildReviewSystemInstruction(panduanJson),
-        prompt: buildReviewPrompt(body.script, body.currentJson, scenePlan, round, maxRounds),
+      buildRequest: (compact) => ({
+        systemInstruction: buildReviewSystemInstruction(compact ? '' : panduanJson, compact),
+        prompt: buildReviewPrompt(
+          compact ? script.slice(0, 2_500) : script,
+          compact ? currentJson.slice(0, 6_000) : currentJson,
+          scenePlan ? (compact ? scenePlan.slice(0, 2_500) : scenePlan) : undefined,
+          round,
+          maxRounds,
+        ),
         images,
-      },
+      }),
     });
     res.json(result);
   } catch (err) {
@@ -673,16 +757,26 @@ app.post('/api/ai/auto/study', async (req: Request, res: Response) => {
   const env = resolveRequestEnv(req, preferredProvider);
   const reusedSkill = parseOptionalSkillRef(body.reusedSkill);
 
+  const script = body.script;
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       env,
-      request: {
+      buildRequest: (compact) => ({
         systemInstruction: buildAutoStudySystemInstruction(),
-        prompt: buildAutoStudyPrompt(body.script, reusedSkill),
+        prompt: buildAutoStudyPrompt(
+          compact ? script.slice(0, 4_000) : script,
+          reusedSkill && compact
+            ? {
+                name: reusedSkill.name,
+                skillMd: reusedSkill.skillMd.slice(0, 2_500),
+                sampleJson: reusedSkill.sampleJson.slice(0, 2_500),
+              }
+            : reusedSkill,
+        ),
         timeoutMs: 75_000,
-      },
+      }),
     });
     res.json(result);
   } catch (err) {
@@ -703,20 +797,19 @@ app.post('/api/ai/auto/create-skill', async (req: Request, res: Response) => {
   }
   const preferredProvider = sanitizeProviderId(body.provider);
   const env = resolveRequestEnv(req, preferredProvider);
+  const script = body.script.slice(0, MAX_SCRIPT_CHARS);
+  const studyJson = body.studyJson.slice(0, MAX_PLAN_CHARS);
 
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       env,
-      request: {
-        systemInstruction: buildAutoSkillSystemInstruction(BEBAS_SKILL_TEMPLATE),
-        prompt: buildAutoSkillPrompt(
-          body.script.slice(0, MAX_SCRIPT_CHARS),
-          body.studyJson.slice(0, MAX_PLAN_CHARS),
-        ),
+      buildRequest: (compact) => ({
+        systemInstruction: buildAutoSkillSystemInstruction(BEBAS_SKILL_TEMPLATE, compact),
+        prompt: buildAutoSkillPrompt(script, studyJson, compact),
         timeoutMs: 110_000,
-      },
+      }),
     });
     res.json(result);
   } catch (err) {
@@ -763,26 +856,30 @@ app.post('/api/ai/auto/review', async (req: Request, res: Response) => {
       ? Math.max(1, Math.min(5, Math.floor(body.maxRounds)))
       : 3;
 
+  const script = body.script.slice(0, MAX_SCRIPT_CHARS);
+  const currentJson = body.currentJson;
+  const currentEngineJs = body.currentEngineJs;
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       requireVision: true,
       env,
-      request: {
+      buildRequest: (compact) => ({
         systemInstruction: buildAutoReviewSystemInstruction(),
         prompt: buildAutoReviewPrompt(
-          body.script.slice(0, MAX_SCRIPT_CHARS),
+          script,
           studyJson,
           skillMd,
-          body.currentJson,
-          body.currentEngineJs,
+          currentJson,
+          currentEngineJs,
           round,
           maxRounds,
+          compact,
         ),
         images,
         timeoutMs: 110_000,
-      },
+      }),
     });
     res.json(result);
   } catch (err) {
@@ -820,23 +917,27 @@ app.post('/api/ai/auto/revise', async (req: Request, res: Response) => {
   const studyJson = typeof body.studyJson === 'string' ? body.studyJson.slice(0, MAX_PLAN_CHARS) : '';
   const skillMd = typeof body.skillMd === 'string' ? body.skillMd.slice(0, 40_000) : '';
 
+  const instruction = body.instruction;
+  const currentJson = body.currentJson;
+  const currentEngineJs = body.currentEngineJs;
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       env,
-      request: {
+      buildRequest: (compact) => ({
         systemInstruction: buildAutoRevisionSystemInstruction(),
         prompt: buildAutoRevisionPrompt(
-          body.instruction,
+          instruction,
           script,
           studyJson,
           skillMd,
-          body.currentJson,
-          body.currentEngineJs,
+          currentJson,
+          currentEngineJs,
+          compact,
         ),
         timeoutMs: 110_000,
-      },
+      }),
     });
     res.json(result);
   } catch (err) {
@@ -874,21 +975,22 @@ app.post('/api/ai/vo-script', async (req: Request, res: Response) => {
   const voiceStyle = typeof body.voiceStyle === 'string' ? body.voiceStyle.trim().slice(0, 32) : 'auto';
   const voMode = body.voMode === 'dialog' ? 'dialog' : 'narasi';
 
+  const script = body.script;
   try {
-    const result = await invokeAiWithFallback({
+    const result = await invokeWithCompactFallback({
       preferredProvider,
       preferredModel: body.model,
       env,
-      request: {
+      buildRequest: (compact) => ({
         systemInstruction: buildVoScriptSystemInstruction(),
-        prompt: buildVoScriptPrompt(body.script, {
-          studyJson,
-          storyJson,
+        prompt: buildVoScriptPrompt(compact ? script.slice(0, 4_000) : script, {
+          studyJson: studyJson ? (compact ? studyJson.slice(0, 3_000) : studyJson) : undefined,
+          storyJson: storyJson ? (compact ? storyJson.slice(0, 4_000) : storyJson) : undefined,
           voiceStyle,
           voMode,
         }),
         timeoutMs: 75_000,
-      },
+      }),
     });
     res.json(result);
   } catch (err) {

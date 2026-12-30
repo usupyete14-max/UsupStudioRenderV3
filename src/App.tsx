@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Monitor, RefreshCw, Smartphone } from 'lucide-react';
+import { Monitor, RefreshCw, Settings, Smartphone } from 'lucide-react';
 import { CONTOH_CERITA } from './data/sampleStory';
 import {
   computeStoryTimeline,
@@ -1522,7 +1522,7 @@ export default function App() {
         setGenerateError(result.message);
       } else {
         setGenerateError(result.message);
-        setGenerateErrorShowSettings(/404|model|503|429|API key/i.test(result.message));
+        setGenerateErrorShowSettings(/404|413|402|model|503|429|token|kredit|API key/i.test(result.message));
       }
     } finally {
       generateAbortRef.current = null;
@@ -1574,7 +1574,7 @@ export default function App() {
         if (!res.ok) {
           if (res.reason !== 'aborted' && !opts?.silent) {
             setVoError(res.message);
-            setVoErrorShowSettings(/404|model|503|429|API key/i.test(res.message));
+            setVoErrorShowSettings(/404|413|402|model|503|429|token|kredit|API key/i.test(res.message));
           }
           return;
         }
@@ -1670,7 +1670,7 @@ export default function App() {
 
       if (!result.ok) {
         setAutoError(result.message);
-        setAutoErrorShowSettings(/404|model|503|429|API key/i.test(result.message));
+        setAutoErrorShowSettings(/404|413|402|model|503|429|token|kredit|API key/i.test(result.message));
         return;
       }
 
@@ -2522,6 +2522,18 @@ export default function App() {
           )}
 
           <div className="flex items-center gap-2 shrink-0">
+            {isMobileMode && (
+              <button
+                type="button"
+                data-testid="btn-mobile-settings"
+                onClick={() => setIsSettingsOpen(true)}
+                aria-label="Pengaturan"
+                title="Pengaturan Penyedia AI"
+                className="min-h-[44px] min-w-[44px] inline-flex items-center justify-center rounded-lg bg-[#1c2026] border border-[#2c323b] text-[#e5e7eb] hover:bg-[#262b33] transition-colors cursor-pointer shrink-0"
+              >
+                <Settings className="w-4 h-4" aria-hidden="true" />
+              </button>
+            )}
             <button
               type="button"
               data-testid="btn-switch-ui-mode"

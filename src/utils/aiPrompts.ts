@@ -45,8 +45,8 @@ export function buildPlanPrompt(script: string): string {
   ].join('\n');
 }
 
-export function buildJsonSystemInstruction(panduanJson: string): string {
-  return [
+export function buildJsonSystemInstruction(panduanJson: string, compact = false): string {
+  const baseLines = [
     'Kamu adalah penulis JSON cerita untuk mesin animasi vertikal 9:16 "Studio Cerita".',
     'Balas HANYA dengan satu objek JSON valid tanpa teks pengantar, tanpa penjelasan, dan tanpa blok markdown.',
     '',
@@ -79,10 +79,18 @@ export function buildJsonSystemInstruction(panduanJson: string): string {
     '- Posisi subtitle aman default: "gaya.teks.posisi_y": 0.78 agar tidak menutupi wajah tokoh.',
     '- Untuk adegan horor/gelap, pastikan warna "terang" cukup kontras (misal "#d8d8d8") dan vinyet <= 0.85 agar tokoh tetap terbaca jelas.',
     '- Semua warna wajib format hex "#RRGGBB" atau "#RGB".',
-    '',
-    'PANDUAN LENGKAP PANDUAN_JSON.md:',
-    panduanJson,
-  ].join('\n');
+  ];
+
+  if (compact) {
+    baseLines.push(
+      '',
+      'Ringkasan blok "gaya" opsional: { warna: { terang, bayangan }, langit: { gradasi: ["#hex1","#hex2"] }, filter: { vinyet: 0..1, kontras: 0.8..1.6 }, teks: { posisi_y: 0.78..0.86, ukuran: 36..52 } }.',
+    );
+    return baseLines.join('\n');
+  }
+
+  baseLines.push('', 'PANDUAN LENGKAP PANDUAN_JSON.md:', panduanJson);
+  return baseLines.join('\n');
 }
 
 export function buildJsonInitialPrompt(script: string, scenePlan?: string): string {
@@ -129,8 +137,8 @@ export function buildJsonRepairPrompt(
   ].join('\n');
 }
 
-export function buildReviewSystemInstruction(panduanJson: string): string {
-  return [
+export function buildReviewSystemInstruction(panduanJson: string, compact = false): string {
+  const lines = [
     'Kamu adalah pengawas kualitas visual (QA director) untuk video animasi vertikal 9:16 "Studio Cerita".',
     'Tugasmu: periksa gambar tangkapan layar dari TENGAH setiap shot beserta JSON cerita dan naskah asli.',
     'Periksa 4 hal ini pada SETIAP gambar adegan:',
@@ -149,10 +157,11 @@ export function buildReviewSystemInstruction(panduanJson: string): string {
     '  "story": { ...OBJEK cerita.json lengkap yang sudah diperbaiki (harus 100% valid sesuai PANDUAN_JSON.md)... }',
     '}',
     'Jika semua shot sudah bagus dan tidak perlu diubah, isi "perlu_perbaikan": false, "perubahan": [], dan "story" tetap berisi JSON asli.',
-    '',
-    'Referensi PANDUAN_JSON.md:',
-    panduanJson,
-  ].join('\n');
+  ];
+  if (!compact) {
+    lines.push('', 'Referensi PANDUAN_JSON.md:', panduanJson);
+  }
+  return lines.join('\n');
 }
 
 export function buildReviewPrompt(
@@ -310,38 +319,54 @@ export function buildAutoStudyPrompt(
   return parts.join('\n');
 }
 
-export function buildAutoSkillSystemInstruction(bebasTemplate: {
-  skillMd: string;
-  engineJs: string;
-  sampleJson: string;
-}): string {
-  return [
+export function buildAutoSkillSystemInstruction(
+  bebasTemplate: {
+    skillMd: string;
+    engineJs: string;
+    sampleJson: string;
+  },
+  compact = false,
+): string {
+  const header = [
     'Kamu adalah pembuat skill animasi HTML5 Canvas 2D vertikal 9:16 untuk Studio Cerita.',
-    'Tugasmu: buat SATU skill BARU yang dirancang KHUSUS untuk naskah dan hasil tahap 1 (daftar tokoh, tempat, benda, suasana, gaya visual).',
-    'Jadikan skill "bebas" di bawah ini sebagai CONTOH DASAR struktur & kontrak API, lalu gambar SELURUH tokoh, tempat, dan benda cerita ini secara KHUSUS (bukan generik!).',
+    'Buat SATU skill BARU khusus naskah & hasil tahap 1 (gambar seluruh tokoh, tempat, dan benda secara khusus, bukan generik).',
     '',
     'KONTRAK WAJIB engine.js:',
     '- Kanvas HTML selalu memiliki id="c" (jangan buat canvas pengganti).',
     '- Wajib mendefinisikan fungsi global: async function siapkan(cerita, fonts) { ... }',
-    '- Wajib mendefinisikan fungsi global: function gambar(t) { ... } (sinkron atau async, menggambar frame deterministik pada waktu t dalam detik).',
-    '- JANGAN gunakan fetch, XMLHttpRequest, WebSocket, URL eksternal (http/https), gambar eksternal, atau document.cookie/parent/localStorage.',
-    '- JANGAN gunakan Math.random()! Gunakan fungsi hash/PRNG deterministik seperti __hash(seed).',
-    '- JANGAN gunakan tag </script> di dalam string JS.',
-    '- Gunakan Canvas 2D yang rapi, berlapis, ekspresif, kaya detail visual (gradien langit, pencahayaan rim/glow, latar depan/tengah/belakang, bayangan kaki, rambut/pakaian/aksesori sesuai ciri_tetap tiap tokoh, animasi napas/jalan/lambai/mulut bicara, benda khusus cerita yang digambar jelas, partikel suasana).',
-    '- Pastikan tokoh selalu berada di dalam frame aman (tidak terpotong tepi), pencahayaan cukup terang sehingga tokoh terbaca jelas, dan subtitle tampil rapi di bagian bawah (y sekitar 0.80–0.86) dengan outline kontras.',
-    '- Tulis kode JavaScript yang bersih, tanpa error sintaks, kompatibel dengan browser modern, dan ringkas-efisien (sekitar 200-420 baris).',
+    '- Wajib mendefinisikan fungsi global: function gambar(t) { ... } (deterministik pada waktu t dalam detik).',
+    '- DILARANG fetch, XMLHttpRequest, WebSocket, URL eksternal, Math.random(), atau tag </script>. Gunakan hash deterministik __hash(seed).',
+    '- Layer rapi: latar gradien + elemen tempat, bayangan kaki, tokoh sesuai ciri_tetap (animasi napas/jalan/bicara), benda penting cerita, partikel suasana, subtitle kontras di y=0.80..0.86.',
+    compact
+      ? '- Kode JS bersih tanpa error sintaks (ringkas sekitar 90-150 baris namun semua tokoh, tempat, benda & subtitle tergambar jelas).'
+      : '- Kode JS bersih tanpa error sintaks (sekitar 180-320 baris).',
     '',
     'KONTRAK WAJIB contoh.json:',
-    '- Akar JSON objek { ukuran: [720, 1280], fps: 24, judul, ... , shots: [ ... ] }',
-    '- "shots" minimal 1 elemen, setiap shot memiliki "durasi" (angka > 0).',
+    '- { ukuran: [720, 1280], fps: 24, judul, gaya, tokoh, shots: [ { durasi (>0), tempat, kamera, teks: [...], aktor: [...] } ] }',
     '',
-    'Balas HANYA dengan satu objek JSON valid berformat:',
-    '{',
-    '  "nama": "Nama singkat skill khusus cerita ini",',
-    '  "skillMd": "Isi lengkap SKILL.md (markdown dokumentasi skema JSON, daftar tokoh, tempat, benda, gaya visual)",',
-    '  "engineJs": "Isi lengkap file engine.js sebagai string JavaScript murni",',
-    '  "sampleJson": { ...objek contoh.json valid dengan minimal 2 shot... }',
-    '}',
+    'Balas HANYA satu objek JSON valid:',
+    '{ "nama": "Nama singkat", "skillMd": "Markdown singkat skema, tokoh, tempat, benda", "engineJs": "Kode JS murni engine.js", "sampleJson": { ...minimal 2 shot... } }',
+  ];
+
+  if (compact) {
+    header.push(
+      '',
+      '=== RINGKASAN POLA SKILL "bebas" ===',
+      'let _st = null, _c = null, _ctx = null, _W = 720, _H = 1280, _font = "sans-serif";',
+      'function __hash(n) { const x = Math.sin(n * 127.1 + 311.7) * 43758.5453123; return x - Math.floor(x); }',
+      'async function siapkan(cerita, fonts) {',
+      '  _st = cerita || { ukuran:[720,1280], fps:24, shots:[] };',
+      '  _W = (_st.ukuran && _st.ukuran[0]) || 720; _H = (_st.ukuran && _st.ukuran[1]) || 1280;',
+      '  _c = document.getElementById("c"); _c.width = _W; _c.height = _H; _ctx = _c.getContext("2d");',
+      '  if (fonts && fonts.judul) _font = fonts.judul;',
+      '}',
+      'function _cariShot(t) { let acc = 0; const s = _st.shots || []; for (let i = 0; i < s.length; i++) { const d = Math.max(0.5, Number(s[i].durasi) || 3); if (t < acc + d || i === s.length - 1) return { shot: s[i], idx: i, local: Math.max(0, t - acc), dur: d }; acc += d; } return { shot: { durasi: 3, teks: [] }, idx: 0, local: 0, dur: 3 }; }',
+      'function gambar(t) { /* panggil _cariShot(t), gambar latar, benda, tokoh sesuai ciri_tetap, partikel, dan subtitle outlined di bawah */ }',
+    );
+    return header.join('\n');
+  }
+
+  header.push(
     '',
     '=== CONTOH DASAR: SKILL "bebas" ===',
     '--- bebas/SKILL.md ---',
@@ -350,20 +375,23 @@ export function buildAutoSkillSystemInstruction(bebasTemplate: {
     bebasTemplate.sampleJson,
     '--- bebas/engine.js ---',
     bebasTemplate.engineJs,
-  ].join('\n');
+  );
+  return header.join('\n');
 }
 
-export function buildAutoSkillPrompt(script: string, studyJson: string): string {
+export function buildAutoSkillPrompt(script: string, studyJson: string, compact = false): string {
+  const safeStudy = compact ? studyJson.trim().slice(0, 4500) : studyJson.trim();
+  const safeScript = compact ? script.trim().slice(0, 3500) : script.trim();
   return [
     'Buat skill baru khusus cerita ini berdasarkan hasil tahap 1 (pelajari naskah) berikut.',
     'Pastikan SETIAP tokoh (dengan ciri_tetap masing-masing), SETIAP tempat, dan SETIAP benda penting digambar dengan fungsi gambar khusus di engine.js.',
     'Pastikan warna, suasana, dan pencahayaan sesuai gaya_visual yang telah dirancang.',
     '',
     'HASIL TAHAP 1 (STUDI NASKAH):',
-    studyJson.trim(),
+    safeStudy,
     '',
     'NASKAH ASLI:',
-    script.trim(),
+    safeScript,
   ].join('\n');
 }
 
@@ -419,6 +447,7 @@ export function buildAutoReviewPrompt(
   currentEngineJs: string,
   round: number,
   maxRounds: number,
+  compact = false,
 ): string {
   return [
     `Ini pemeriksaan visual sandbox putaran ${round}/${maxRounds}.`,
@@ -426,19 +455,19 @@ export function buildAutoReviewPrompt(
     'Perbaiki kesalahan yang paling nyata agar hasilnya rapi, jelas, konsisten, dan sesuai cerita.',
     '',
     'STUDI NASKAH:',
-    studyJson.slice(0, 12_000),
+    studyJson.slice(0, compact ? 2_500 : 12_000),
     '',
     'SKILL.md:',
-    skillMd.slice(0, 8_000),
+    skillMd.slice(0, compact ? 1_500 : 8_000),
     '',
     'NASKAH ASLI:',
-    script.trim(),
+    compact ? script.trim().slice(0, 2_500) : script.trim(),
     '',
     'JSON CERITA SAAT INI:',
-    currentJson.trim(),
+    compact ? currentJson.trim().slice(0, 6_000) : currentJson.trim(),
     '',
     'engine.js SAAT INI:',
-    currentEngineJs.slice(0, 40_000),
+    currentEngineJs.slice(0, compact ? 9_000 : 40_000),
   ].join('\n');
 }
 
@@ -467,25 +496,26 @@ export function buildAutoRevisionPrompt(
   skillMd: string,
   currentJson: string,
   currentEngineJs: string,
+  compact = false,
 ): string {
   return [
     'PERMINTAAN REVISI PENGGUNA:',
     instruction.trim(),
     '',
     'NASKAH ASLI:',
-    script.trim(),
+    compact ? script.trim().slice(0, 2_500) : script.trim(),
     '',
     'STUDI NASKAH:',
-    studyJson.slice(0, 10_000),
+    studyJson.slice(0, compact ? 2_500 : 10_000),
     '',
     'SKILL.md:',
-    skillMd.slice(0, 8_000),
+    skillMd.slice(0, compact ? 1_500 : 8_000),
     '',
     'JSON CERITA SAAT INI:',
-    currentJson.trim(),
+    compact ? currentJson.trim().slice(0, 6_000) : currentJson.trim(),
     '',
     'engine.js SAAT INI:',
-    currentEngineJs.slice(0, 40_000),
+    currentEngineJs.slice(0, compact ? 9_000 : 40_000),
   ].join('\n');
 }
 

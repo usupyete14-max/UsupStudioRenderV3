@@ -361,6 +361,12 @@ export function formatUpstreamError(
       message: `Kredit/saldo ${label} tidak cukup (402). Di OpenRouter Anda bisa menekan "Muat Model" di Pengaturan lalu pilih model berakhiran :free.`,
     };
   }
+  if (status === 413 || /request too large|tokens per minute|payload too large/i.test(cleanMsg)) {
+    return {
+      status: 413,
+      message: `Ukuran prompt terlalu besar untuk batas token ${label} (413). Gunakan naskah lebih ringkas atau beralih ke Gemini di Pengaturan.`,
+    };
+  }
   if (status === 429 || /RESOURCE_EXHAUSTED|rate[_ ]?limit|quota/i.test(cleanMsg)) {
     return {
       status: 429,
@@ -595,7 +601,11 @@ async function callOpenAICompatible(
     response = await sendOpenAiRequest(true);
     if (response.status === 400) {
       const firstBody = await response.clone().text().catch(() => '');
-      if (/response_format|json_object|json mode|structured/i.test(firstBody)) {
+      if (
+        /response_format|json_object|json mode|structured|json_validate_failed|failed to validate json|failed_generation/i.test(
+          firstBody,
+        )
+      ) {
         response = await sendOpenAiRequest(false);
       }
     }
@@ -626,9 +636,13 @@ async function callOpenAICompatible(
   }
 
   const payload = (await response.json()) as {
-    choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }>; reasoning?: string } }>;
+    choices?: Array<{
+      finish_reason?: string;
+      message?: { content?: string | Array<{ type?: string; text?: string }>; reasoning?: string };
+    }>;
   };
-  const rawContent = payload?.choices?.[0]?.message?.content;
+  const firstChoice = payload?.choices?.[0];
+  const rawContent = firstChoice?.message?.content;
   const text =
     typeof rawContent === 'string'
       ? rawContent
@@ -638,6 +652,13 @@ async function callOpenAICompatible(
             .join('')
         : '';
   if (!text.trim()) {
+    if (firstChoice?.finish_reason === 'length') {
+      throw new AiProviderError(
+        provider,
+        502,
+        `Output ${cfg.label} terpotong karena batas token. Coba naskah lebih ringkas atau pilih Gemini di Pengaturan.`,
+      );
+    }
     throw new AiProviderError(
       provider,
       502,

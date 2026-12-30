@@ -398,6 +398,9 @@ export function formatApiError(status: number, rawBody: string): string {
     detail = rawBody.slice(0, 200).trim();
   }
 
+  if (status === 413 || /request too large|tokens per minute|payload too large/i.test(detail)) {
+    return 'Ukuran prompt terlalu besar untuk batas token penyedia AI (413). Gunakan naskah lebih ringkas atau pilih Gemini di Pengaturan.';
+  }
   if (detail) {
     return detail;
   }

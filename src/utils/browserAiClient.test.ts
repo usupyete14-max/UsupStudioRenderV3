@@ -19,6 +19,8 @@ import {
 } from './geminiStory';
 import { runAutoModePipeline } from './autoMode';
 import { generateVoScript } from './voScript';
+import { buildAutoSkillSystemInstruction } from './aiPrompts';
+import { BEBAS_SKILL_TEMPLATE } from './bebasSkillTemplate';
 
 const GITHUB_PAGES_405_HTML =
   '<html> <head><title>405 Not Allowed</title></head> <body bgcolor="white"> <center><h1>405 Not Allowed</h1></center> </body> </html>';
@@ -35,8 +37,9 @@ describe('static host detection & error formatting', () => {
     assert.ok(!msg.includes('<h1>'), 'must not contain raw heading tags');
   });
 
-  it('gives clear guidance for HTTP 402 credit errors and strips think tags in extractJsonText', () => {
+  it('gives clear guidance for HTTP 402 credit and HTTP 413 token-limit errors and strips think tags in extractJsonText', () => {
     assert.match(formatApiError(402, ''), /402|:free/);
+    assert.match(formatApiError(413, 'Request too large for model tokens per minute'), /413|Gemini|ringkas/);
     const raw = '<think>planning...</think>\nHasil:\n```json\n{"judul":"Nara"}\n```';
     assert.equal(extractJsonText(raw), '{"judul":"Nara"}');
   });
@@ -406,3 +409,195 @@ describe('direct browser AI execution on GitHub Pages', () => {
     }
   });
 });
+
+describe('compact prompts & HTTP 413 TPM protection', () => {
+  it('builds a compact auto-skill system instruction under 4,500 chars while preserving the engine contract', () => {
+    const full = buildAutoSkillSystemInstruction(BEBAS_SKILL_TEMPLATE, false);
+    const compact = buildAutoSkillSystemInstruction(BEBAS_SKILL_TEMPLATE, true);
+
+    assert.ok(full.length > 15_000, `expected full prompt > 15000 chars, got ${full.length}`);
+    assert.ok(compact.length < 4_500, `expected compact prompt < 4500 chars, got ${compact.length}`);
+    assert.ok(compact.includes('id="c"'));
+    assert.ok(compact.includes('siapkan(cerita, fonts)'));
+    assert.ok(compact.includes('gambar(t)'));
+    assert.ok(compact.includes('__hash'));
+    assert.ok(compact.includes('Math.random()'));
+    assert.ok(!compact.includes('--- bebas/engine.js ---'));
+  });
+
+  it('automatically sends compact prompts for Groq on /api/ai/auto/create-skill well below 8,000 TPM', async () => {
+    let sentPayloadChars = 0;
+    let sentSystem = '';
+    const largeStudyJson = JSON.stringify({
+      judul: 'Dapur Tengah Malam',
+      tokoh: [
+        { id: 'ibu', nama: 'Ibu', ciri_tetap: 'Kebaya hijau pudar, rambut disanggul rapi, wajah tenang' },
+        { id: 'sari', nama: 'Sari', ciri_tetap: 'Kaos biru tua, rambut sebahu dikuncir, ekspresi tegang' },
+        { id: 'penjemput', nama: 'Penjemput', ciri_tetap: 'Jubah hitam panjang, bayangan menutupi wajah' },
+      ],
+      tempat: [
+        { id: 'dapur', nama: 'Dapur', deskripsi: 'Dapur kayu sempit dengan lampu kuning redup dan kompor tua' },
+        { id: 'pintu', nama: 'Pintu Belakang', deskripsi: 'Pintu kayu retak menghadap gelapnya hujan malam' },
+        { id: 'koridor', nama: 'Koridor', deskripsi: 'Lorong panjang berubin kusam menuju ruang tengah' },
+      ],
+      adegan: Array.from({ length: 7 }, (_, i) => ({
+        nomor: i + 1,
+        durasi: 3.5,
+        tempat: i % 2 === 0 ? 'dapur' : 'pintu',
+        tokoh: ['ibu', 'sari'],
+        aksi: `Adegan ke-${i + 1} penuh ketegangan di dapur malam`,
+        dialog: [`Kalimat dialog adegan ${i + 1}`],
+      })),
+    });
+
+    const res = await dispatchStaticAiEndpoint(
+      '/api/ai/auto/create-skill',
+      {
+        script: 'Cerita horor dapur tengah malam. '.repeat(25),
+        studyJson: largeStudyJson,
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+      },
+      { groq: 'gsk_demo' },
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const sysMsg = body.messages?.find((m) => m.role === 'system')?.content ?? '';
+        const usrMsg = body.messages?.find((m) => m.role === 'user')?.content ?? '';
+        sentSystem = sysMsg;
+        sentPayloadChars = sysMsg.length + usrMsg.length;
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    nama: 'Dapur Malam',
+                    skillMd: '# Dapur Malam',
+                    engineJs: 'async function siapkan(c, f) {}\nfunction gambar(t) {}',
+                    sampleJson: { ukuran: [720, 1280], fps: 24, shots: [{ durasi: 3, teks: ['Tok tok'] }] },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    );
+
+    assert.equal(res.ok, true);
+    assert.ok(!sentSystem.includes('--- bebas/engine.js ---'), 'Groq must use compact template');
+    assert.ok(sentPayloadChars < 12_000, `expected Groq payload < 12000 chars, got ${sentPayloadChars}`);
+  });
+
+  it('retries once with compact prompt when a non-Groq provider returns HTTP 413', async () => {
+    const sizes: number[] = [];
+    const res = await dispatchStaticAiEndpoint(
+      '/api/ai/auto/create-skill',
+      {
+        script: 'Kisah singkat di pantai senja.',
+        studyJson: JSON.stringify({ judul: 'Pantai Senja', tokoh: [], tempat: [], adegan: [] }),
+        provider: 'openrouter',
+        model: 'google/gemma-3-27b-it:free',
+      },
+      { openrouter: 'sk-or-demo' },
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          messages?: Array<{ role: string; content: string }>;
+        };
+        const total = (body.messages ?? []).reduce((sum, m) => sum + m.content.length, 0);
+        sizes.push(total);
+        if (sizes.length === 1) {
+          return new Response(
+            JSON.stringify({ error: { message: 'Request too large (413) tokens per minute exceeded' } }),
+            { status: 413, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [
+              {
+                message: {
+                  content: JSON.stringify({
+                    nama: 'Pantai Senja',
+                    skillMd: '# Pantai Senja',
+                    engineJs: 'async function siapkan(c, f) {}\nfunction gambar(t) {}',
+                    sampleJson: { ukuran: [720, 1280], fps: 24, shots: [{ durasi: 3, teks: ['Senja'] }] },
+                  }),
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(sizes.length, 2);
+    assert.ok(sizes[0] > 15_000, `first attempt should be full prompt, got ${sizes[0]}`);
+    assert.ok(sizes[1] < 4_500, `retry should be compact prompt, got ${sizes[1]}`);
+  });
+
+  it('retries without response_format when Groq returns HTTP 400 json_validate_failed', async () => {
+    const seenFormats: unknown[] = [];
+    const res = await dispatchStaticAiEndpoint(
+      '/api/ai/auto/create-skill',
+      {
+        script: 'Kisah singkat malam hujan.',
+        studyJson: JSON.stringify({ judul: 'Malam Hujan', tokoh: [], tempat: [], adegan: [] }),
+        provider: 'groq',
+        model: 'openai/gpt-oss-120b',
+      },
+      { groq: 'gsk_demo' },
+      async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        seenFormats.push(body.response_format);
+        if (seenFormats.length === 1) {
+          return new Response(
+            JSON.stringify({
+              error: {
+                message: 'Failed to validate JSON. Please adjust your prompt.',
+                code: 'json_validate_failed',
+              },
+            }),
+            { status: 400, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: '{"ok":true}' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(seenFormats.length, 2);
+    assert.deepEqual(seenFormats[0], { type: 'json_object' });
+    assert.equal(seenFormats[1], undefined);
+  });
+
+  it('returns clear Indonesian error when provider truncates empty content with finish_reason=length', async () => {
+    const res = await dispatchStaticAiEndpoint(
+      '/api/ai/auto/study',
+      { script: 'Naskah panjang.', provider: 'groq', model: 'openai/gpt-oss-120b' },
+      { groq: 'gsk_demo' },
+      async () =>
+        new Response(
+          JSON.stringify({
+            choices: [{ finish_reason: 'length', message: { content: '' } }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+    );
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.match(res.message, /terpotong|batas token/i);
+    }
+  });
+});
+

@@ -242,6 +242,9 @@ function formatDirectError(providerLabel: string, status: number, rawDetail: str
   if (status === 402 || /insufficient[_ ]?(?:balance|credits|funds|quota)/i.test(lower)) {
     return `Kredit/saldo ${providerLabel} tidak cukup (402). Di OpenRouter Anda bisa menekan "Muat Model" di Pengaturan lalu pilih model berakhiran :free.`;
   }
+  if (status === 413 || /request too large|tokens per minute|payload too large/i.test(lower)) {
+    return `Ukuran prompt terlalu besar untuk batas token ${providerLabel} (413). Gunakan naskah lebih ringkas atau beralih ke Gemini di Pengaturan.`;
+  }
   if (status === 429 || lower.includes('rate limit') || lower.includes('quota')) {
     return `Kuota / batas permintaan ${providerLabel} terlampaui (429). Tunggu sebentar atau ganti model/penyedia di Pengaturan.`;
   }
@@ -477,10 +480,14 @@ async function callOpenAICompatibleDirect(
   let response: Response;
   try {
     response = await sendRequest(true);
-    // Some vision or custom models reject response_format json_object with HTTP 400; retry once without it.
+    // Some vision/reasoning models reject response_format json_object or fail strict json_validate_failed; retry once without it.
     if (response.status === 400) {
       const firstBody = await response.clone().text().catch(() => '');
-      if (/response_format|json_object|json mode/i.test(firstBody)) {
+      if (
+        /response_format|json_object|json mode|structured|json_validate_failed|failed to validate json|failed_generation/i.test(
+          firstBody,
+        )
+      ) {
         response = await sendRequest(false);
       }
     }
@@ -501,10 +508,12 @@ async function callOpenAICompatibleDirect(
 
   const payload = (await response.json()) as {
     choices?: Array<{
+      finish_reason?: string;
       message?: { content?: string | Array<{ type?: string; text?: string }> };
     }>;
   };
-  const rawContent = payload?.choices?.[0]?.message?.content;
+  const firstChoice = payload?.choices?.[0];
+  const rawContent = firstChoice?.message?.content;
   const text =
     typeof rawContent === 'string'
       ? rawContent
@@ -514,6 +523,12 @@ async function callOpenAICompatibleDirect(
             .join('')
         : '';
   if (!text.trim()) {
+    if (firstChoice?.finish_reason === 'length') {
+      throw new DirectProviderError(
+        502,
+        `Output ${meta.label} terpotong karena batas token. Coba naskah lebih ringkas atau pilih Gemini di Pengaturan.`,
+      );
+    }
     throw new DirectProviderError(502, `${meta.label} tidak mengembalikan teks JSON.`);
   }
   return text;
@@ -671,7 +686,14 @@ export async function dispatchStaticAiEndpoint(
   const preferredModel = body.model;
   const script = typeof body.script === 'string' ? body.script.trim() : '';
 
-  try {
+  const buildEndpointRequest = async (compact: boolean): Promise<{
+    ok: true;
+    systemInstruction: string;
+    prompt: string;
+    images?: DirectAiImageInput[];
+    requireVision: boolean;
+    timeoutMs: number;
+  } | { ok: false; message: string }> => {
     let systemInstruction = '';
     let prompt = '';
     let images: DirectAiImageInput[] | undefined;
@@ -680,23 +702,27 @@ export async function dispatchStaticAiEndpoint(
 
     if (endpoint === '/api/ai/plan') {
       if (!script) {
-        return { ok: false, aborted: false, message: 'Kotak Naskah masih kosong. Tulis alur cerita terlebih dahulu.' };
+        return { ok: false, message: 'Kotak Naskah masih kosong. Tulis alur cerita terlebih dahulu.' };
       }
       systemInstruction = buildPlanSystemInstruction();
-      prompt = buildPlanPrompt(script);
+      prompt = buildPlanPrompt(compact ? script.slice(0, 3500) : script);
     } else if (endpoint === '/api/ai/generate' || endpoint === '/api/gemini/generate') {
       if (!script) {
-        return { ok: false, aborted: false, message: 'Kotak Naskah masih kosong. Tulis alur cerita terlebih dahulu.' };
+        return { ok: false, message: 'Kotak Naskah masih kosong. Tulis alur cerita terlebih dahulu.' };
       }
       const skillContext = parseSkillRef(body.skillContext);
       const scenePlan =
-        typeof body.scenePlan === 'string' && body.scenePlan.trim() ? body.scenePlan : undefined;
+        typeof body.scenePlan === 'string' && body.scenePlan.trim()
+          ? compact
+            ? body.scenePlan.slice(0, 4000)
+            : body.scenePlan
+          : undefined;
 
       prompt = skillContext
         ? scenePlan
-          ? buildAutoJsonWithStudyPrompt(script, scenePlan)
-          : buildSkillJsonPrompt(script)
-        : buildJsonInitialPrompt(script, scenePlan);
+          ? buildAutoJsonWithStudyPrompt(compact ? script.slice(0, 3500) : script, scenePlan)
+          : buildSkillJsonPrompt(compact ? script.slice(0, 3500) : script)
+        : buildJsonInitialPrompt(compact ? script.slice(0, 3500) : script, scenePlan);
 
       if (
         typeof body.previousJson === 'string' &&
@@ -710,51 +736,73 @@ export async function dispatchStaticAiEndpoint(
         const snippet = typeof errObj.snippet === 'string' ? errObj.snippet : undefined;
         const repairAttempt = typeof body.repairAttempt === 'number' ? body.repairAttempt : 1;
         const maxRepairs = typeof body.maxRepairs === 'number' ? body.maxRepairs : 3;
+        const prevJson = compact ? body.previousJson.slice(0, 6000) : body.previousJson;
+        const safeScript = compact ? script.slice(0, 3500) : script;
         prompt = skillContext
-          ? buildSkillRepairPrompt(script, body.previousJson, { location, message }, repairAttempt, maxRepairs)
-          : buildJsonRepairPrompt(script, body.previousJson, { location, message, snippet }, repairAttempt, maxRepairs);
+          ? buildSkillRepairPrompt(safeScript, prevJson, { location, message }, repairAttempt, maxRepairs)
+          : buildJsonRepairPrompt(safeScript, prevJson, { location, message, snippet }, repairAttempt, maxRepairs);
       }
 
       if (skillContext) {
         systemInstruction = buildSkillJsonSystemInstruction(
           skillContext.name,
-          skillContext.skillMd,
-          skillContext.sampleJson,
+          compact ? skillContext.skillMd.slice(0, 2800) : skillContext.skillMd,
+          compact ? skillContext.sampleJson.slice(0, 2800) : skillContext.sampleJson,
         );
       } else {
-        const panduanJson = await loadPanduanJsonBrowser(options?.panduanJsonOverride);
-        systemInstruction = buildJsonSystemInstruction(panduanJson);
+        const panduanJson = compact ? '' : await loadPanduanJsonBrowser(options?.panduanJsonOverride);
+        systemInstruction = buildJsonSystemInstruction(panduanJson, compact);
       }
       timeoutMs = 95_000;
     } else if (endpoint === '/api/ai/review') {
       const currentJson = typeof body.currentJson === 'string' ? body.currentJson.trim() : '';
       images = parseImagesArray(body.images);
       if (!script || !currentJson || images.length === 0) {
-        return { ok: false, aborted: false, message: 'Data pemeriksaan visual tidak lengkap.' };
+        return { ok: false, message: 'Data pemeriksaan visual tidak lengkap.' };
       }
-      const panduanJson = await loadPanduanJsonBrowser(options?.panduanJsonOverride);
+      const panduanJson = compact ? '' : await loadPanduanJsonBrowser(options?.panduanJsonOverride);
       const scenePlan =
-        typeof body.scenePlan === 'string' && body.scenePlan.trim() ? body.scenePlan : undefined;
+        typeof body.scenePlan === 'string' && body.scenePlan.trim()
+          ? compact
+            ? body.scenePlan.slice(0, 2500)
+            : body.scenePlan
+          : undefined;
       const round = typeof body.round === 'number' ? body.round : 1;
       const maxRounds = typeof body.maxRounds === 'number' ? body.maxRounds : 2;
-      systemInstruction = buildReviewSystemInstruction(panduanJson);
-      prompt = buildReviewPrompt(script, currentJson, scenePlan, round, maxRounds);
+      systemInstruction = buildReviewSystemInstruction(panduanJson, compact);
+      prompt = buildReviewPrompt(
+        compact ? script.slice(0, 2500) : script,
+        compact ? currentJson.slice(0, 6000) : currentJson,
+        scenePlan,
+        round,
+        maxRounds,
+      );
       requireVision = true;
       timeoutMs = 110_000;
     } else if (endpoint === '/api/ai/auto/study') {
       if (!script) {
-        return { ok: false, aborted: false, message: 'Kotak Naskah masih kosong. Tempel naskah cerita terlebih dahulu.' };
+        return { ok: false, message: 'Kotak Naskah masih kosong. Tempel naskah cerita terlebih dahulu.' };
       }
       systemInstruction = buildAutoStudySystemInstruction();
-      prompt = buildAutoStudyPrompt(script, parseSkillRef(body.reusedSkill));
+      const reused = parseSkillRef(body.reusedSkill);
+      prompt = buildAutoStudyPrompt(
+        compact ? script.slice(0, 4000) : script,
+        reused && compact
+          ? {
+              name: reused.name,
+              skillMd: reused.skillMd.slice(0, 2500),
+              sampleJson: reused.sampleJson.slice(0, 2500),
+            }
+          : reused,
+      );
       timeoutMs = 75_000;
     } else if (endpoint === '/api/ai/auto/create-skill') {
       const studyJson = typeof body.studyJson === 'string' ? body.studyJson.trim() : '';
       if (!script || !studyJson) {
-        return { ok: false, aborted: false, message: 'Naskah dan hasil studi tahap 1 wajib tersedia.' };
+        return { ok: false, message: 'Naskah dan hasil studi tahap 1 wajib tersedia.' };
       }
-      systemInstruction = buildAutoSkillSystemInstruction(BEBAS_SKILL_TEMPLATE);
-      prompt = buildAutoSkillPrompt(script, studyJson);
+      systemInstruction = buildAutoSkillSystemInstruction(BEBAS_SKILL_TEMPLATE, compact);
+      prompt = buildAutoSkillPrompt(script, studyJson, compact);
       timeoutMs = 110_000;
     } else if (endpoint === '/api/ai/auto/review') {
       const currentJson = typeof body.currentJson === 'string' ? body.currentJson.trim() : '';
@@ -763,12 +811,21 @@ export async function dispatchStaticAiEndpoint(
       const skillMd = typeof body.skillMd === 'string' ? body.skillMd : '';
       images = parseImagesArray(body.images);
       if (!script || !currentJson || !currentEngineJs || images.length === 0) {
-        return { ok: false, aborted: false, message: 'Data tangkapan layar sandbox untuk pemeriksaan visual tidak lengkap.' };
+        return { ok: false, message: 'Data tangkapan layar sandbox untuk pemeriksaan visual tidak lengkap.' };
       }
       const round = typeof body.round === 'number' ? body.round : 1;
       const maxRounds = typeof body.maxRounds === 'number' ? body.maxRounds : 3;
       systemInstruction = buildAutoReviewSystemInstruction();
-      prompt = buildAutoReviewPrompt(script, studyJson, skillMd, currentJson, currentEngineJs, round, maxRounds);
+      prompt = buildAutoReviewPrompt(
+        script,
+        studyJson,
+        skillMd,
+        currentJson,
+        currentEngineJs,
+        round,
+        maxRounds,
+        compact,
+      );
       requireVision = true;
       timeoutMs = 110_000;
     } else if (endpoint === '/api/ai/auto/revise') {
@@ -778,39 +835,80 @@ export async function dispatchStaticAiEndpoint(
       const studyJson = typeof body.studyJson === 'string' ? body.studyJson : '';
       const skillMd = typeof body.skillMd === 'string' ? body.skillMd : '';
       if (!instruction || !currentJson || !currentEngineJs) {
-        return { ok: false, aborted: false, message: 'Instruksi revisi atau data proyek aktif belum lengkap.' };
+        return { ok: false, message: 'Instruksi revisi atau data proyek aktif belum lengkap.' };
       }
       systemInstruction = buildAutoRevisionSystemInstruction();
-      prompt = buildAutoRevisionPrompt(instruction, script, studyJson, skillMd, currentJson, currentEngineJs);
+      prompt = buildAutoRevisionPrompt(instruction, script, studyJson, skillMd, currentJson, currentEngineJs, compact);
       timeoutMs = 110_000;
     } else if (endpoint === '/api/ai/vo-script') {
       if (!script) {
-        return { ok: false, aborted: false, message: 'Kotak Naskah utama masih kosong. Tulis atau tempel naskah terlebih dahulu.' };
+        return { ok: false, message: 'Kotak Naskah utama masih kosong. Tulis atau tempel naskah terlebih dahulu.' };
       }
-      const studyJson = typeof body.studyJson === 'string' ? body.studyJson : undefined;
-      const storyJson = typeof body.storyJson === 'string' ? body.storyJson : undefined;
+      const studyJson = typeof body.studyJson === 'string' ? (compact ? body.studyJson.slice(0, 3000) : body.studyJson) : undefined;
+      const storyJson = typeof body.storyJson === 'string' ? (compact ? body.storyJson.slice(0, 4000) : body.storyJson) : undefined;
       const voiceStyle = typeof body.voiceStyle === 'string' ? body.voiceStyle.trim().slice(0, 32) : 'auto';
       const voMode = body.voMode === 'dialog' ? 'dialog' : 'narasi';
       systemInstruction = buildVoScriptSystemInstruction();
-      prompt = buildVoScriptPrompt(script, { studyJson, storyJson, voiceStyle, voMode });
+      prompt = buildVoScriptPrompt(compact ? script.slice(0, 4000) : script, {
+        studyJson,
+        storyJson,
+        voiceStyle,
+        voMode,
+      });
       timeoutMs = 75_000;
     } else {
-      return { ok: false, aborted: false, message: STATIC_HOST_NO_KEY_MESSAGE };
+      return { ok: false, message: STATIC_HOST_NO_KEY_MESSAGE };
     }
 
-    const payload = await invokeDirectWithFallback({
-      preferredProvider,
-      preferredModel,
-      userApiKeys,
-      requireVision,
-      systemInstruction,
-      prompt,
-      images,
-      timeoutMs,
-      fetchImpl,
-      signal,
-    });
-    return { ok: true, payload };
+    return { ok: true, systemInstruction, prompt, images, requireVision, timeoutMs };
+  };
+
+  try {
+    const startCompact = preferredProvider === 'groq';
+    const firstBuilt = await buildEndpointRequest(startCompact);
+    if (!firstBuilt.ok) {
+      return { ok: false, aborted: false, message: firstBuilt.message };
+    }
+
+    try {
+      const payload = await invokeDirectWithFallback({
+        preferredProvider,
+        preferredModel,
+        userApiKeys,
+        requireVision: firstBuilt.requireVision,
+        systemInstruction: firstBuilt.systemInstruction,
+        prompt: firstBuilt.prompt,
+        images: firstBuilt.images,
+        timeoutMs: firstBuilt.timeoutMs,
+        fetchImpl,
+        signal,
+      });
+      return { ok: true, payload };
+    } catch (firstErr) {
+      if (
+        !startCompact &&
+        firstErr instanceof DirectProviderError &&
+        firstErr.status === 413 &&
+        !signal?.aborted
+      ) {
+        const compactBuilt = await buildEndpointRequest(true);
+        if (!compactBuilt.ok) throw firstErr;
+        const payload = await invokeDirectWithFallback({
+          preferredProvider,
+          preferredModel,
+          userApiKeys,
+          requireVision: compactBuilt.requireVision,
+          systemInstruction: compactBuilt.systemInstruction,
+          prompt: compactBuilt.prompt,
+          images: compactBuilt.images,
+          timeoutMs: compactBuilt.timeoutMs,
+          fetchImpl,
+          signal,
+        });
+        return { ok: true, payload };
+      }
+      throw firstErr;
+    }
   } catch (err) {
     if (signal?.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
       return { ok: false, aborted: true, message: 'Proses dibatalkan.' };

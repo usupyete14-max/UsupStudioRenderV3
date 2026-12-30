@@ -235,8 +235,10 @@ describe('skillSandbox', () => {
     assert.ok(SKILL_IFRAME_CSP.includes("connect-src 'none'"));
     assert.ok(doc.includes(SKILL_IFRAME_CSP));
     assert.ok(doc.includes('<canvas id="c"'));
-    assert.ok(doc.includes('await siapkan(msg.story, [])'));
-    assert.ok(doc.includes('await gambar(t)'));
+    assert.ok(doc.includes("resolveEntry('siapkan')"));
+    assert.ok(doc.includes("resolveEntry('gambar')"));
+    assert.ok(doc.includes('await fnSiapkan(msg.story, [])'));
+    assert.ok(doc.includes('await fnGambar(t)'));
     assert.ok(doc.includes('createImageBitmap(canvas)'));
     assert.ok(doc.includes('skill:frame'));
     assert.ok(!doc.includes('/* </script> */'));

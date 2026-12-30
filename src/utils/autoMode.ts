@@ -225,13 +225,21 @@ export function validateEngineJsContract(
   if (typeof engineJs !== 'string' || !engineJs.trim()) {
     return { ok: false, message: 'Kode engine.js kosong.' };
   }
-  if (!/\bfunction\s+siapkan\s*\(/.test(engineJs)) {
+  const hasSiapkan =
+    /\bfunction\s+siapkan\s*\(/.test(engineJs) ||
+    /\b(?:window|globalThis)\s*\.\s*siapkan\s*=/.test(engineJs) ||
+    /\b(?:const|let|var)\s+siapkan\s*=\s*(?:async\s+)?(?:function\b|\()/.test(engineJs);
+  if (!hasSiapkan) {
     return {
       ok: false,
       message: 'engine.js harus mendefinisikan fungsi siapkan(cerita, fonts).',
     };
   }
-  if (!/\bfunction\s+gambar\s*\(/.test(engineJs)) {
+  const hasGambar =
+    /\bfunction\s+gambar\s*\(/.test(engineJs) ||
+    /\b(?:window|globalThis)\s*\.\s*gambar\s*=/.test(engineJs) ||
+    /\b(?:const|let|var)\s+gambar\s*=\s*(?:async\s+)?(?:function\b|\()/.test(engineJs);
+  if (!hasGambar) {
     return {
       ok: false,
       message: 'engine.js harus mendefinisikan fungsi gambar(t).',

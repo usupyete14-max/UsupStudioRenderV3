@@ -101,6 +101,15 @@ ${safeEngine}
     }
   }
 
+  function resolveEntry(name) {
+    if (typeof window[name] === 'function') return window[name];
+    try {
+      if (name === 'siapkan' && typeof siapkan === 'function') return siapkan;
+      if (name === 'gambar' && typeof gambar === 'function') return gambar;
+    } catch (_e) { /* lexical lookup optional */ }
+    return null;
+  }
+
   window.addEventListener('message', async function (event) {
     if (event.source !== parent) return;
     var msg = event.data;
@@ -114,13 +123,15 @@ ${safeEngine}
         var h = Math.max(64, Math.round(Number(msg.height) || 1280));
         canvas.width = w;
         canvas.height = h;
-        if (typeof siapkan !== 'function') {
+        var fnSiapkan = resolveEntry('siapkan');
+        var fnGambarInit = resolveEntry('gambar');
+        if (!fnSiapkan) {
           throw new Error('Fungsi async siapkan(cerita, []) tidak ditemukan di engine.js.');
         }
-        if (typeof gambar !== 'function') {
+        if (!fnGambarInit) {
           throw new Error('Fungsi gambar(t) tidak ditemukan di engine.js.');
         }
-        await siapkan(msg.story, []);
+        await fnSiapkan(msg.story, []);
         parent.postMessage({ type: 'skill:ready', reqId: reqId }, '*');
       } catch (err) {
         sendError(reqId, err);
@@ -131,11 +142,12 @@ ${safeEngine}
     if (msg.type === 'skill:render') {
       activeReq = reqId;
       try {
-        if (typeof gambar !== 'function') {
+        var fnGambar = resolveEntry('gambar');
+        if (!fnGambar) {
           throw new Error('Fungsi gambar(t) tidak ditemukan di engine.js.');
         }
         var t = Number(msg.t) || 0;
-        await gambar(t);
+        await fnGambar(t);
         if (typeof createImageBitmap !== 'function') {
           throw new Error('Browser tidak mendukung createImageBitmap di dalam sandbox.');
         }

@@ -119,6 +119,20 @@ describe('BEBAS_SKILL_TEMPLATE', () => {
       assert.ok(sampleCheck.totalSeconds > 0);
     }
   });
+
+  it('accepts window.siapkan/window.gambar and const arrow declarations in validateEngineJsContract', () => {
+    const windowForm = `
+      window.siapkan = async function (cerita, fonts) { window.__c = cerita; };
+      window.gambar = function (t) { return t; };
+    `;
+    const constForm = `
+      const siapkan = async (cerita, fonts) => { window.__c = cerita; };
+      const gambar = (t) => t;
+    `;
+    assert.equal(validateEngineJsContract(windowForm).ok, true);
+    assert.equal(validateEngineJsContract(constForm).ok, true);
+    assert.equal(validateEngineJsContract('window.siapkan = () => {};').ok, false);
+  });
 });
 
 describe('validateEngineJsContract', () => {
